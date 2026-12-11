@@ -56,7 +56,7 @@ for k = 1:first_null,
 	
 minus_3db = minus_3db - 1 ; 		# Arrays are 1 based so subtract 1.
 	
-minus_3db = minus_3db + (stop_atten - spec (minus_3db)) / (spec (minus_3db+1) - spec (minus_3db)) ;
+minus_3db = minus_3db + (-3.0 - spec (minus_3db)) / (spec (minus_3db+1) - spec (minus_3db)) ;
 
 minus_3db = minus_3db / spec_len ;
 
