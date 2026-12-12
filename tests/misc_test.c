@@ -23,6 +23,7 @@ static void error_test (void) ;
 static void src_ratio_test (void) ;
 static void zero_input_test (int converter) ;
 static void get_channels_test (int converter);
+static void bad_channels_test (int converter) ;
 
 int
 main (void)
@@ -47,6 +48,11 @@ main (void)
 	get_channels_test (SRC_LINEAR) ;
 #ifdef ENABLE_SINC_FAST_CONVERTER
 	get_channels_test (SRC_SINC_FASTEST) ;
+#endif
+	bad_channels_test (SRC_ZERO_ORDER_HOLD) ;
+	bad_channels_test (SRC_LINEAR) ;
+#ifdef ENABLE_SINC_FAST_CONVERTER
+	bad_channels_test (SRC_SINC_FASTEST) ;
 #endif
 	puts ("") ;
 	return 0 ;
@@ -206,3 +212,28 @@ static void get_channels_test(int converter)
 		state = src_delete(state);
 	}
 }
+
+static void
+bad_channels_test (int converter)
+{	SRC_STATE *state ;
+	int channels, error ;
+
+	printf ("    %s (%-26s) ...... ", __func__, src_get_name (converter)) ;
+	fflush (stdout) ;
+
+	for (channels = -1 ; channels <= 0 ; channels++)
+	{	error = 0 ;
+		state = src_new (converter, channels, &error) ;
+		if (state != NULL)
+		{	printf ("\n\nLine %d : src_new should fail for %d channels.\n\n", __LINE__, channels) ;
+			exit (1) ;
+			} ;
+		if (error == 0 || strstr (src_strerror (error), "Channel count") == NULL)
+		{	printf ("\n\nLine %d : Expected a channel count error for %d channels, got %d (%s).\n\n", __LINE__, channels, error, src_strerror (error)) ;
+			exit (1) ;
+			} ;
+		} ;
+
+	puts ("ok") ;
+} /* bad_channels_test */
+
