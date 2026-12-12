@@ -23,6 +23,7 @@ static void error_test (void) ;
 static void src_ratio_test (void) ;
 static void zero_input_test (int converter) ;
 static void get_channels_test (int converter);
+static void channel_consistency_test (int converter) ;
 
 int
 main (void)
@@ -48,6 +49,8 @@ main (void)
 #ifdef ENABLE_SINC_FAST_CONVERTER
 	get_channels_test (SRC_SINC_FASTEST) ;
 #endif
+	channel_consistency_test (SRC_ZERO_ORDER_HOLD) ;
+	channel_consistency_test (SRC_LINEAR) ;
 	puts ("") ;
 	return 0 ;
 } /* main */
@@ -206,3 +209,82 @@ static void get_channels_test(int converter)
 		state = src_delete(state);
 	}
 }
+
+#define CC_MAX_CHANNELS	9
+#define CC_IN_FRAMES	64
+#define CC_OUT_FRAMES	512
+
+static void
+channel_consistency_test (int converter)
+{	static const double ratios [] = { 0.099, 0.3, 1.1, 3.1, 9.9 } ;
+	static float mono_in [CC_IN_FRAMES], mono_out [CC_OUT_FRAMES] ;
+	static float multi_in [CC_IN_FRAMES * CC_MAX_CHANNELS], multi_out [CC_OUT_FRAMES * CC_MAX_CHANNELS] ;
+	SRC_STATE *mono_state, *multi_state ;
+	SRC_DATA mono_data, multi_data ;
+	int r, channels, in_frames, block, k, ch ;
+	long i ;
+
+	printf ("    %s (%-26s) ", __func__, src_get_name (converter)) ;
+	fflush (stdout) ;
+
+	/*
+	** The same signal in every channel must give the same frame counts,
+	** and the mono output in every channel, whatever the channel count.
+	** Single frame inputs are left out: the linear converter reads before
+	** the start of the input in that case, which is a separate bug (#208).
+	*/
+	for (r = 0 ; r < ARRAY_LEN (ratios) ; r++)
+		for (channels = 2 ; channels <= CC_MAX_CHANNELS ; channels++)
+			for (in_frames = 2 ; in_frames <= CC_IN_FRAMES ; in_frames++)
+			{	mono_state = src_new (converter, 1, NULL) ;
+				multi_state = src_new (converter, channels, NULL) ;
+				if (mono_state == NULL || multi_state == NULL)
+				{	printf ("\n\nLine %d : src_new failed.\n\n", __LINE__) ;
+					exit (1) ;
+					} ;
+
+				for (block = 0 ; block < 4 ; block++)
+				{	for (k = 0 ; k < in_frames ; k++)
+					{	mono_in [k] = (float) (((block * 37 + k * 11) % 23) - 11) / 16.0f ;
+						for (ch = 0 ; ch < channels ; ch++)
+							multi_in [k * channels + ch] = mono_in [k] ;
+						} ;
+
+					memset (&mono_data, 0, sizeof (mono_data)) ;
+					mono_data.data_in = mono_in ;
+					mono_data.input_frames = in_frames ;
+					mono_data.data_out = mono_out ;
+					mono_data.output_frames = CC_OUT_FRAMES ;
+					mono_data.src_ratio = ratios [r] ;
+
+					multi_data = mono_data ;
+					multi_data.data_in = multi_in ;
+					multi_data.data_out = multi_out ;
+
+					src_process (mono_state, &mono_data) ;
+					src_process (multi_state, &multi_data) ;
+
+					if (mono_data.input_frames_used != multi_data.input_frames_used
+							|| mono_data.output_frames_gen != multi_data.output_frames_gen)
+					{	printf ("\n\nLine %d : ratio %g, %d channels, %d input frames, block %d : used/generated %ld/%ld, but %ld/%ld for 1 channel.\n\n",
+								__LINE__, ratios [r], channels, in_frames, block,
+								multi_data.input_frames_used, multi_data.output_frames_gen,
+								mono_data.input_frames_used, mono_data.output_frames_gen) ;
+						exit (1) ;
+						} ;
+
+					for (i = 0 ; i < mono_data.output_frames_gen ; i++)
+						for (ch = 0 ; ch < channels ; ch++)
+							if (multi_out [i * channels + ch] != mono_out [i])
+							{	printf ("\n\nLine %d : ratio %g, %d channels : output differs from mono at frame %ld (%d input frames, block %d, %.9g vs %.9g).\n\n",
+										__LINE__, ratios [r], channels, i, in_frames, block, multi_out [i * channels + ch], mono_out [i]) ;
+								exit (1) ;
+								} ;
+					} ;
+
+				src_delete (mono_state) ;
+				src_delete (multi_state) ;
+				} ;
+
+	puts ("ok") ;
+} /* channel_consistency_test */
