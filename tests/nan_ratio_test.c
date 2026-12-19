@@ -1,5 +1,5 @@
 /*
-** Copyright (c) 2002-2016, Erik de Castro Lopo <erikd@mega-nerd.com>
+** Copyright (c) 2026, Alexander Marzouca
 ** All rights reserved.
 **
 ** This code is released under 2-clause BSD license. Please see the

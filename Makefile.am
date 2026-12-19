@@ -86,6 +86,7 @@ TESTS = \
 	tests/float_short_test \
 	tests/misc_test \
 	tests/multi_channel_test \
+	tests/nan_ratio_test \
 	tests/nullptr_test \
 	tests/reset_test \
 	tests/simple_test \
@@ -139,6 +140,9 @@ tests_varispeed_test_LDADD = src/libsamplerate.la $(FFTW3_LIBS)
 
 tests_clone_test_SOURCES = tests/clone_test.c tests/util.c tests/util.h
 tests_clone_test_LDADD = src/libsamplerate.la
+
+tests_nan_ratio_test_SOURCES = tests/nan_ratio_test.c tests/util.c tests/util.h
+tests_nan_ratio_test_LDADD = src/libsamplerate.la
 
 tests_nullptr_test_SOURCES = tests/nullptr_test.c tests/util.c tests/util.h
 tests_nullptr_test_LDADD = src/libsamplerate.la
