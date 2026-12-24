@@ -242,8 +242,8 @@ sinc_filter_new (int converter_type, int channels)
 
 		priv->b_len = 3 * (int) psf_lrint ((priv->coeff_half_len + 2.0) / priv->index_inc * SRC_MAX_RATIO + 1) ;
 		priv->b_len = MAX (priv->b_len, 4096) ;
-		priv->b_len *= channels ;
 		priv->b_len += 1 ; // There is a <= check against samples_in_hand requiring a buffer bigger than the calculation above
+		priv->b_len *= channels ;
 
 
 		priv->buffer = (float *) calloc (priv->b_len + channels, sizeof (float)) ;
