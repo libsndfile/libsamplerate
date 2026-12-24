@@ -89,6 +89,14 @@ nullptr_test (int converter)
 
 	src_state = src_delete (src_state) ;
 
+	/* NULL SRC_DATA passed to src_simple() must return an error, not crash. */
+	error = src_simple (NULL, converter, NUM_CHANNELS) ;
+	if (error == 0 || strstr (src_strerror (error), "SRC_DATA pointer is NULL") == NULL)
+	{	printf ("\n\nLine %d : src_simple(NULL) returned %d (%s), expected SRC_ERR_BAD_DATA.\n\n",
+				__LINE__, error, src_strerror (error) ? src_strerror (error) : "NULL") ;
+		exit (1) ;
+		} ;
+
 	puts ("ok") ;
 } /* nullptr_test */
 
