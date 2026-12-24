@@ -73,7 +73,22 @@ typedef struct
 	float	*buffer ;
 } SINC_FILTER ;
 
+#if defined (_MSC_VER)
+#define SINC_RESTRICT __restrict
+#elif defined (__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
+#define SINC_RESTRICT restrict
+#else
+#define SINC_RESTRICT
+#endif
+
+#if defined (HAVE_SSE2_INTRINSICS) && !defined (USE_TARGET_ATTRIBUTE)
+#define SINC_USE_SSE2 1
+#else
+#define SINC_USE_SSE2 0
+#endif
+
 static SRC_ERROR sinc_multichan_vari_process (SRC_STATE *state, SRC_DATA *data) ;
+static SRC_ERROR sinc_oct_vari_process (SRC_STATE *state, SRC_DATA *data) ;
 static SRC_ERROR sinc_hex_vari_process (SRC_STATE *state, SRC_DATA *data) ;
 static SRC_ERROR sinc_quad_vari_process (SRC_STATE *state, SRC_DATA *data) ;
 static SRC_ERROR sinc_stereo_vari_process (SRC_STATE *state, SRC_DATA *data) ;
@@ -89,6 +104,15 @@ static SRC_STATE_VT sinc_multichan_state_vt =
 {
 	sinc_multichan_vari_process,
 	sinc_multichan_vari_process,
+	sinc_reset,
+	sinc_copy,
+	sinc_close
+} ;
+
+static SRC_STATE_VT sinc_oct_state_vt =
+{
+	sinc_oct_vari_process,
+	sinc_oct_vari_process,
 	sinc_reset,
 	sinc_copy,
 	sinc_close
@@ -290,6 +314,8 @@ sinc_state_new (int converter_type, int channels, SRC_ERROR *error)
 		state->vt = &sinc_quad_state_vt ;
 	else if (state->channels == 6)
 		state->vt = &sinc_hex_state_vt ;
+	else if (state->channels == 8)
+		state->vt = &sinc_oct_state_vt ;
 	else
 		state->vt = &sinc_multichan_state_vt ;
 
@@ -367,72 +393,323 @@ sinc_copy (SRC_STATE *state)
 **	Beware all ye who dare pass this point. There be dragons here.
 */
 
-static inline double
-calc_output_single (SINC_FILTER *filter, increment_t increment, increment_t start_filter_index)
-{	double		fraction, left, right, icoeff ;
-	increment_t	filter_index, max_filter_index ;
-	int			data_index, coeff_count, indx ;
+static inline int
+sinc_samples_in_hand (int b_end, int b_current, int b_len)
+{	int diff = b_end - b_current ;
+	if (diff < 0)
+		diff += b_len ;
+	else if (diff >= b_len)
+		diff -= b_len ;
+	return diff ;
+} /* sinc_samples_in_hand */
 
-	/* Convert input parameters into fixed point. */
-	max_filter_index = int_to_fp (filter->coeff_half_len) ;
-
-	/* First apply the left half of the filter. */
-	filter_index = start_filter_index ;
-	coeff_count = (max_filter_index - filter_index) / increment ;
-	filter_index = filter_index + coeff_count * increment ;
-	data_index = filter->b_current - coeff_count ;
-
-	if (data_index < 0) /* Avoid underflow access to filter->buffer. */
-	{	int steps = -data_index ;
-		/* If the assert triggers we would have to take care not to underflow/overflow */
-		assert (steps <= int_div_ceil (filter_index, increment)) ;
-		filter_index -= increment * steps ;
-		data_index += steps ;
-	}
-	left = 0.0 ;
-	while (filter_index >= MAKE_INCREMENT_T (0))
-	{	fraction = fp_to_double (filter_index) ;
-		indx = fp_to_int (filter_index) ;
-		assert (indx >= 0 && indx + 1 < filter->coeff_half_len + 2) ;
-		icoeff = filter->coeffs [indx] + fraction * (filter->coeffs [indx + 1] - filter->coeffs [indx]) ;
-		assert (data_index >= 0 && data_index < filter->b_len) ;
-		assert (data_index < filter->b_end) ;
-		left += icoeff * filter->buffer [data_index] ;
-
-		filter_index -= increment ;
-		data_index = data_index + 1 ;
+static inline int
+sinc_advance_current (int b_current, int step, int b_len)
+{	b_current += step ;
+	if (b_current >= b_len)
+	{	b_current -= b_len ;
+		if (b_current >= b_len)
+			b_current %= b_len ;
 		} ;
+	return b_current ;
+} /* sinc_advance_current */
 
-	/* Now apply the right half of the filter. */
-	filter_index = increment - start_filter_index ;
-	coeff_count = (max_filter_index - filter_index) / increment ;
-	filter_index = filter_index + coeff_count * increment ;
-	data_index = filter->b_current + 1 + coeff_count ;
+static inline double
+sinc_lerp_coeff (const coeff_t *coeffs, increment_t filter_index)
+{	double fraction = fp_to_double (filter_index) ;
+	int indx = fp_to_int (filter_index) ;
+	return coeffs [indx] + fraction * (coeffs [indx + 1] - coeffs [indx]) ;
+} /* sinc_lerp_coeff */
 
+static inline double
+sinc_lerp_coeff_const_frac (const coeff_t *coeffs, int indx, double fraction)
+{	return coeffs [indx] + fraction * (coeffs [indx + 1] - coeffs [indx]) ;
+} /* sinc_lerp_coeff_const_frac */
+
+#if SINC_USE_SSE2
+static inline __m128d
+sinc_load_f32x2_as_f64x2 (const float *p)
+{	return _mm_cvtps_pd (_mm_castsi128_ps (_mm_loadl_epi64 ((const __m128i *) p))) ;
+} /* sinc_load_f32x2_as_f64x2 */
+
+static inline void
+sinc_load_f32x4_as_f64x2 (const float *p, __m128d *lo, __m128d *hi)
+{	__m128 v = _mm_loadu_ps (p) ;
+	*lo = _mm_cvtps_pd (v) ;
+	*hi = _mm_cvtps_pd (_mm_movehl_ps (v, v)) ;
+} /* sinc_load_f32x4_as_f64x2 */
+#endif
+
+static double
+calc_output_single (SINC_FILTER *filter, increment_t increment, increment_t start_filter_index, int base_count, increment_t base_rem)
+{	const coeff_t * SINC_RESTRICT coeffs = filter->coeffs ;
+	const float * SINC_RESTRICT buf = filter->buffer ;
+	double		left, right ;
+	increment_t	fi_l, fi_r, r0 ;
+	int			data_l, data_r, coeff_count_l, coeff_count_r, steps, n_l, n_r, common ;
+
+	/* Left half setup. */
+	coeff_count_l = (start_filter_index <= base_rem) ? base_count : (base_count - 1) ;
+	fi_l = start_filter_index + coeff_count_l * increment ;
+	data_l = filter->b_current - coeff_count_l ;
+	steps = 0 ;
+
+	if (data_l < 0) /* Avoid underflow access to filter->buffer. */
+	{	steps = -data_l ;
+		assert (steps <= int_div_ceil (fi_l, increment)) ;
+		fi_l -= increment * steps ;
+		data_l += steps ;
+	}
+	n_l = (fi_l >= MAKE_INCREMENT_T (0)) ? (coeff_count_l - steps + 1 + (start_filter_index >= increment ? 1 : 0)) : 0 ;
+
+	/* Right half setup. */
+	r0 = increment - start_filter_index ;
+	coeff_count_r = (r0 <= base_rem) ? base_count : (base_count - 1) ;
+	fi_r = r0 + coeff_count_r * increment ;
+	data_r = filter->b_current + 1 + coeff_count_r ;
+	n_r = (r0 > MAKE_INCREMENT_T (0)) ? (coeff_count_r + 1) : MAX (coeff_count_r, 1) ;
+
+	left = 0.0 ;
 	right = 0.0 ;
-	do
-	{	fraction = fp_to_double (filter_index) ;
-		indx = fp_to_int (filter_index) ;
-		assert (indx < filter->coeff_half_len + 2) ;
-		icoeff = filter->coeffs [indx] + fraction * (filter->coeffs [indx + 1] - filter->coeffs [indx]) ;
-		assert (data_index >= 0 && data_index < filter->b_len) ;
-		assert (data_index < filter->b_end) ;
-		right += icoeff * filter->buffer [data_index] ;
+	common = MIN (n_l, n_r) ;
 
-		filter_index -= increment ;
-		data_index = data_index - 1 ;
+	if (fp_fraction_part (increment) == 0)
+	{	int int_inc = fp_to_int (increment) ;
+		double frac_l = (n_l > 0) ? fp_to_double (fi_l) : 0.0 ;
+		double frac_r = fp_to_double (fi_r) ;
+		int indx_l = fp_to_int (fi_l) ;
+		int indx_r = fp_to_int (fi_r) ;
+
+		for (int k = 0 ; k < common ; k++)
+		{	assert (indx_l >= 0 && indx_l + 1 < filter->coeff_half_len + 2) ;
+			assert (indx_r >= 0 && indx_r + 1 < filter->coeff_half_len + 2) ;
+			assert (data_l >= 0 && data_l < filter->b_end) ;
+			assert (data_r >= 0 && data_r < filter->b_end) ;
+			left += sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l) * buf [data_l] ;
+			right += sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r) * buf [data_r] ;
+			indx_l -= int_inc ;
+			indx_r -= int_inc ;
+			data_l ++ ;
+			data_r -- ;
+			} ;
+
+		for (int k = common ; k < n_l ; k++)
+		{	assert (indx_l >= 0 && indx_l + 1 < filter->coeff_half_len + 2) ;
+			assert (data_l >= 0 && data_l < filter->b_end) ;
+			left += sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l) * buf [data_l] ;
+			indx_l -= int_inc ;
+			data_l ++ ;
+			} ;
+
+		for (int k = common ; k < n_r ; k++)
+		{	assert (indx_r >= 0 && indx_r + 1 < filter->coeff_half_len + 2) ;
+			assert (data_r >= 0 && data_r < filter->b_end) ;
+			right += sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r) * buf [data_r] ;
+			indx_r -= int_inc ;
+			data_r -- ;
+			} ;
 		}
-	while (filter_index > MAKE_INCREMENT_T (0)) ;
+	else
+	{	for (int k = 0 ; k < common ; k++)
+		{	assert (fp_to_int (fi_l) >= 0 && fp_to_int (fi_l) + 1 < filter->coeff_half_len + 2) ;
+			assert (fp_to_int (fi_r) >= 0 && fp_to_int (fi_r) + 1 < filter->coeff_half_len + 2) ;
+			assert (data_l >= 0 && data_l < filter->b_end) ;
+			assert (data_r >= 0 && data_r < filter->b_end) ;
+			left += sinc_lerp_coeff (coeffs, fi_l) * buf [data_l] ;
+			right += sinc_lerp_coeff (coeffs, fi_r) * buf [data_r] ;
+			fi_l -= increment ;
+			fi_r -= increment ;
+			data_l ++ ;
+			data_r -- ;
+			} ;
+
+		for (int k = common ; k < n_l ; k++)
+		{	assert (fp_to_int (fi_l) >= 0 && fp_to_int (fi_l) + 1 < filter->coeff_half_len + 2) ;
+			assert (data_l >= 0 && data_l < filter->b_end) ;
+			left += sinc_lerp_coeff (coeffs, fi_l) * buf [data_l] ;
+			fi_l -= increment ;
+			data_l ++ ;
+			} ;
+
+		for (int k = common ; k < n_r ; k++)
+		{	assert (fp_to_int (fi_r) >= 0 && fp_to_int (fi_r) + 1 < filter->coeff_half_len + 2) ;
+			assert (data_r >= 0 && data_r < filter->b_end) ;
+			right += sinc_lerp_coeff (coeffs, fi_r) * buf [data_r] ;
+			fi_r -= increment ;
+			data_r -- ;
+			} ;
+		} ;
 
 	return (left + right) ;
 } /* calc_output_single */
 
+static void
+calc_output_single_x2 (const coeff_t * SINC_RESTRICT coeffs, const float * SINC_RESTRICT buf,
+	increment_t increment, int base_count, increment_t base_rem,
+	increment_t sfi0, int b_cur0, increment_t sfi1, int b_cur1, double scale, float * SINC_RESTRICT output)
+{	int ccl0 = (sfi0 <= base_rem) ? base_count : (base_count - 1) ;
+	int ccl1 = (sfi1 <= base_rem) ? base_count : (base_count - 1) ;
+	increment_t fi_l0 = sfi0 + ccl0 * increment ;
+	increment_t fi_l1 = sfi1 + ccl1 * increment ;
+	const float *bl0 = buf + (b_cur0 - ccl0) ;
+	const float *bl1 = buf + (b_cur1 - ccl1) ;
+	int nl0 = ccl0 + 1 + (sfi0 >= increment ? 1 : 0) ;
+	int nl1 = ccl1 + 1 + (sfi1 >= increment ? 1 : 0) ;
+
+	increment_t r0_0 = increment - sfi0 ;
+	increment_t r0_1 = increment - sfi1 ;
+	int ccr0 = (r0_0 <= base_rem) ? base_count : (base_count - 1) ;
+	int ccr1 = (r0_1 <= base_rem) ? base_count : (base_count - 1) ;
+	increment_t fi_r0 = r0_0 + ccr0 * increment ;
+	increment_t fi_r1 = r0_1 + ccr1 * increment ;
+	const float *br0 = buf + (b_cur0 + 1 + ccr0) ;
+	const float *br1 = buf + (b_cur1 + 1 + ccr1) ;
+	int nr0 = (r0_0 > MAKE_INCREMENT_T (0)) ? (ccr0 + 1) : MAX (ccr0, 1) ;
+	int nr1 = (r0_1 > MAKE_INCREMENT_T (0)) ? (ccr1 + 1) : MAX (ccr1, 1) ;
+
+	int common = MIN (MIN (nl0, nr0), MIN (nl1, nr1)) ;
+	double left0 = 0.0, right0 = 0.0, left1 = 0.0, right1 = 0.0 ;
+
+	if (fp_fraction_part (increment) == 0)
+	{	int int_inc = fp_to_int (increment) ;
+		double fl0 = fp_to_double (fi_l0), fl1 = fp_to_double (fi_l1) ;
+		double fr0 = fp_to_double (fi_r0), fr1 = fp_to_double (fi_r1) ;
+		int il0 = fp_to_int (fi_l0), il1 = fp_to_int (fi_l1) ;
+		int ir0 = fp_to_int (fi_r0), ir1 = fp_to_int (fi_r1) ;
+
+#if SINC_USE_SSE2
+		__m128d lv = _mm_setzero_pd () ;
+		__m128d rv = _mm_setzero_pd () ;
+		__m128d flv = _mm_set_pd (fl1, fl0) ;
+		__m128d frv = _mm_set_pd (fr1, fr0) ;
+
+		for (int k = 0 ; k < common ; k++)
+		{	float cl0 = coeffs [il0], dl_c0 = coeffs [il0 + 1] - cl0 ;
+			float cl1 = coeffs [il1], dl_c1 = coeffs [il1 + 1] - cl1 ;
+			__m128d icl = _mm_add_pd (_mm_set_pd (cl1, cl0), _mm_mul_pd (flv, _mm_set_pd (dl_c1, dl_c0))) ;
+			lv = _mm_add_pd (lv, _mm_mul_pd (icl, _mm_set_pd (bl1 [k], bl0 [k]))) ;
+
+			float cr0 = coeffs [ir0], dr_c0 = coeffs [ir0 + 1] - cr0 ;
+			float cr1 = coeffs [ir1], dr_c1 = coeffs [ir1 + 1] - cr1 ;
+			__m128d icr = _mm_add_pd (_mm_set_pd (cr1, cr0), _mm_mul_pd (frv, _mm_set_pd (dr_c1, dr_c0))) ;
+			rv = _mm_add_pd (rv, _mm_mul_pd (icr, _mm_set_pd (br1 [-k], br0 [-k]))) ;
+
+			il0 -= int_inc ; il1 -= int_inc ;
+			ir0 -= int_inc ; ir1 -= int_inc ;
+			} ;
+
+		left0 = _mm_cvtsd_f64 (lv) ;
+		left1 = _mm_cvtsd_f64 (_mm_unpackhi_pd (lv, lv)) ;
+		right0 = _mm_cvtsd_f64 (rv) ;
+		right1 = _mm_cvtsd_f64 (_mm_unpackhi_pd (rv, rv)) ;
+#else
+		for (int k = 0 ; k < common ; k++)
+		{	left0 += sinc_lerp_coeff_const_frac (coeffs, il0, fl0) * bl0 [k] ;
+			right0 += sinc_lerp_coeff_const_frac (coeffs, ir0, fr0) * br0 [-k] ;
+			left1 += sinc_lerp_coeff_const_frac (coeffs, il1, fl1) * bl1 [k] ;
+			right1 += sinc_lerp_coeff_const_frac (coeffs, ir1, fr1) * br1 [-k] ;
+			il0 -= int_inc ; il1 -= int_inc ;
+			ir0 -= int_inc ; ir1 -= int_inc ;
+			} ;
+#endif
+
+		for (int k = common ; k < nl0 ; k++)
+		{	left0 += sinc_lerp_coeff_const_frac (coeffs, il0, fl0) * bl0 [k] ;
+			il0 -= int_inc ;
+			} ;
+		for (int k = common ; k < nr0 ; k++)
+		{	right0 += sinc_lerp_coeff_const_frac (coeffs, ir0, fr0) * br0 [-k] ;
+			ir0 -= int_inc ;
+			} ;
+		for (int k = common ; k < nl1 ; k++)
+		{	left1 += sinc_lerp_coeff_const_frac (coeffs, il1, fl1) * bl1 [k] ;
+			il1 -= int_inc ;
+			} ;
+		for (int k = common ; k < nr1 ; k++)
+		{	right1 += sinc_lerp_coeff_const_frac (coeffs, ir1, fr1) * br1 [-k] ;
+			ir1 -= int_inc ;
+			} ;
+		}
+	else
+	{
+#if SINC_USE_SSE2
+		__m128d lv = _mm_setzero_pd () ;
+		__m128d rv = _mm_setzero_pd () ;
+		__m128d inv_fp = _mm_set1_pd (INV_FP_ONE) ;
+		__m128i v_inc = _mm_set1_epi32 (increment) ;
+		__m128i v_mask = _mm_set1_epi32 ((1 << SHIFT_BITS) - 1) ;
+		__m128i v_fi = _mm_set_epi32 (fi_r1, fi_r0, fi_l1, fi_l0) ;
+
+		for (int k = 0 ; k < common ; k++)
+		{	__m128i v_frac = _mm_and_si128 (v_fi, v_mask) ;
+			__m128i v_idx = _mm_srai_epi32 (v_fi, SHIFT_BITS) ;
+			v_fi = _mm_sub_epi32 (v_fi, v_inc) ;
+
+			int il0 = _mm_cvtsi128_si32 (v_idx) ;
+			int il1 = _mm_cvtsi128_si32 (_mm_srli_si128 (v_idx, 4)) ;
+			__m128d flv = _mm_mul_pd (_mm_cvtepi32_pd (v_frac), inv_fp) ;
+			float cl0 = coeffs [il0], dl_c0 = coeffs [il0 + 1] - cl0 ;
+			float cl1 = coeffs [il1], dl_c1 = coeffs [il1 + 1] - cl1 ;
+			__m128d icl = _mm_add_pd (_mm_set_pd (cl1, cl0), _mm_mul_pd (flv, _mm_set_pd (dl_c1, dl_c0))) ;
+			lv = _mm_add_pd (lv, _mm_mul_pd (icl, _mm_set_pd (bl1 [k], bl0 [k]))) ;
+
+			int ir0 = _mm_cvtsi128_si32 (_mm_srli_si128 (v_idx, 8)) ;
+			int ir1 = _mm_cvtsi128_si32 (_mm_srli_si128 (v_idx, 12)) ;
+			__m128d frv = _mm_mul_pd (_mm_cvtepi32_pd (_mm_srli_si128 (v_frac, 8)), inv_fp) ;
+			float cr0 = coeffs [ir0], dr_c0 = coeffs [ir0 + 1] - cr0 ;
+			float cr1 = coeffs [ir1], dr_c1 = coeffs [ir1 + 1] - cr1 ;
+			__m128d icr = _mm_add_pd (_mm_set_pd (cr1, cr0), _mm_mul_pd (frv, _mm_set_pd (dr_c1, dr_c0))) ;
+			rv = _mm_add_pd (rv, _mm_mul_pd (icr, _mm_set_pd (br1 [-k], br0 [-k]))) ;
+			} ;
+
+		left0 = _mm_cvtsd_f64 (lv) ;
+		left1 = _mm_cvtsd_f64 (_mm_unpackhi_pd (lv, lv)) ;
+		right0 = _mm_cvtsd_f64 (rv) ;
+		right1 = _mm_cvtsd_f64 (_mm_unpackhi_pd (rv, rv)) ;
+
+		fi_l0 -= common * increment ;
+		fi_l1 -= common * increment ;
+		fi_r0 -= common * increment ;
+		fi_r1 -= common * increment ;
+#else
+		for (int k = 0 ; k < common ; k++)
+		{	left0 += sinc_lerp_coeff (coeffs, fi_l0) * bl0 [k] ;
+			right0 += sinc_lerp_coeff (coeffs, fi_r0) * br0 [-k] ;
+			left1 += sinc_lerp_coeff (coeffs, fi_l1) * bl1 [k] ;
+			right1 += sinc_lerp_coeff (coeffs, fi_r1) * br1 [-k] ;
+			fi_l0 -= increment ; fi_l1 -= increment ;
+			fi_r0 -= increment ; fi_r1 -= increment ;
+			} ;
+#endif
+
+		for (int k = common ; k < nl0 ; k++)
+		{	left0 += sinc_lerp_coeff (coeffs, fi_l0) * bl0 [k] ;
+			fi_l0 -= increment ;
+			} ;
+		for (int k = common ; k < nr0 ; k++)
+		{	right0 += sinc_lerp_coeff (coeffs, fi_r0) * br0 [-k] ;
+			fi_r0 -= increment ;
+			} ;
+		for (int k = common ; k < nl1 ; k++)
+		{	left1 += sinc_lerp_coeff (coeffs, fi_l1) * bl1 [k] ;
+			fi_l1 -= increment ;
+			} ;
+		for (int k = common ; k < nr1 ; k++)
+		{	right1 += sinc_lerp_coeff (coeffs, fi_r1) * br1 [-k] ;
+			fi_r1 -= increment ;
+			} ;
+		} ;
+
+	output [0] = (float) (scale * (left0 + right0)) ;
+	output [1] = (float) (scale * (left1 + right1)) ;
+} /* calc_output_single_x2 */
+
 static SRC_ERROR
 sinc_mono_vari_process (SRC_STATE *state, SRC_DATA *data)
 {	SINC_FILTER *filter ;
-	double		input_index, src_ratio, count, float_increment, terminate, rem ;
-	increment_t	increment, start_filter_index ;
-	int			half_filter_chan_len, samples_in_hand ;
+	double		input_index, src_ratio, count, float_increment, terminate, rem, scale, inv_src_ratio ;
+	increment_t	increment, start_filter_index, max_filter_index, base_rem, last_increment ;
+	int			half_filter_chan_len, samples_in_hand, base_count, constant_ratio ;
 
 	if (state->private_data == NULL)
 		return SRC_ERR_NO_PRIVATE ;
@@ -463,22 +740,32 @@ sinc_mono_vari_process (SRC_STATE *state, SRC_DATA *data)
 	input_index = state->last_position ;
 
 	rem = fmod_one (input_index) ;
-	filter->b_current = (filter->b_current + state->channels * psf_lrint (input_index - rem)) % filter->b_len ;
+	filter->b_current = sinc_advance_current (filter->b_current, state->channels * psf_lrint (input_index - rem), filter->b_len) ;
 	input_index = rem ;
 
 	terminate = 1.0 / src_ratio + 1e-20 ;
+
+	max_filter_index = int_to_fp (filter->coeff_half_len) ;
+	constant_ratio = (fabs (state->last_ratio - data->src_ratio) <= 1e-10) ;
+	inv_src_ratio = 1.0 / src_ratio ;
+	float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
+	increment = double_to_fp (float_increment) ;
+	scale = float_increment / filter->index_inc ;
+	base_count = max_filter_index / increment ;
+	base_rem = max_filter_index - base_count * increment ;
+	last_increment = increment ;
 
 	/* Main processing loop. */
 	while (filter->out_gen < filter->out_count)
 	{
 		/* Need to reload buffer? */
-		samples_in_hand = (filter->b_end - filter->b_current + filter->b_len) % filter->b_len ;
+		samples_in_hand = sinc_samples_in_hand (filter->b_end, filter->b_current, filter->b_len) ;
 
 		if (samples_in_hand <= half_filter_chan_len)
 		{	if ((state->error = prepare_data (filter, state->channels, data, half_filter_chan_len)) != 0)
 				return state->error ;
 
-			samples_in_hand = (filter->b_end - filter->b_current + filter->b_len) % filter->b_len ;
+			samples_in_hand = sinc_samples_in_hand (filter->b_end, filter->b_current, filter->b_len) ;
 			if (samples_in_hand <= half_filter_chan_len)
 				break ;
 			} ;
@@ -487,25 +774,54 @@ sinc_mono_vari_process (SRC_STATE *state, SRC_DATA *data)
 		if (filter->b_real_end >= 0)
 		{	if (filter->b_current + input_index + terminate > filter->b_real_end)
 				break ;
+			}
+		else if (constant_ratio && filter->out_gen + 1 < filter->out_count)
+		{	int b_cur0 = filter->b_current ;
+			double idx1 = input_index + inv_src_ratio ;
+			double rem1 = fmod_one (idx1) ;
+			int b_cur1 = sinc_advance_current (b_cur0, psf_lrint (idx1 - rem1), filter->b_len) ;
+			idx1 = rem1 ;
+
+			if (b_cur0 >= base_count && b_cur1 >= base_count &&
+				sinc_samples_in_hand (filter->b_end, b_cur1, filter->b_len) > half_filter_chan_len)
+			{	increment_t sfi0 = double_to_fp (input_index * float_increment) ;
+				increment_t sfi1 = double_to_fp (idx1 * float_increment) ;
+
+				calc_output_single_x2 (filter->coeffs, filter->buffer, increment, base_count, base_rem, sfi0, b_cur0, sfi1, b_cur1, scale, data->data_out + filter->out_gen) ;
+				filter->out_gen += 2 ;
+
+				input_index = idx1 + inv_src_ratio ;
+				rem = fmod_one (input_index) ;
+				filter->b_current = sinc_advance_current (b_cur1, psf_lrint (input_index - rem), filter->b_len) ;
+				input_index = rem ;
+				continue ;
+				} ;
 			} ;
 
-		if (filter->out_count > 0 && fabs (state->last_ratio - data->src_ratio) > 1e-10)
-			src_ratio = state->last_ratio + filter->out_gen * (data->src_ratio - state->last_ratio) / filter->out_count ;
-
-		float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
-		increment = double_to_fp (float_increment) ;
+		if (!constant_ratio && filter->out_count > 0)
+		{	src_ratio = state->last_ratio + filter->out_gen * (data->src_ratio - state->last_ratio) / filter->out_count ;
+			inv_src_ratio = 1.0 / src_ratio ;
+			float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
+			increment = double_to_fp (float_increment) ;
+			scale = float_increment / filter->index_inc ;
+			if (increment != last_increment)
+			{	base_count = max_filter_index / increment ;
+				base_rem = max_filter_index - base_count * increment ;
+				last_increment = increment ;
+				} ;
+			} ;
 
 		start_filter_index = double_to_fp (input_index * float_increment) ;
 
-		data->data_out [filter->out_gen] = (float) ((float_increment / filter->index_inc) *
-										calc_output_single (filter, increment, start_filter_index)) ;
+		data->data_out [filter->out_gen] = (float) (scale *
+										calc_output_single (filter, increment, start_filter_index, base_count, base_rem)) ;
 		filter->out_gen ++ ;
 
 		/* Figure out the next index. */
-		input_index += 1.0 / src_ratio ;
+		input_index += inv_src_ratio ;
 		rem = fmod_one (input_index) ;
 
-		filter->b_current = (filter->b_current + state->channels * psf_lrint (input_index - rem)) % filter->b_len ;
+		filter->b_current = sinc_advance_current (filter->b_current, psf_lrint (input_index - rem), filter->b_len) ;
 		input_index = rem ;
 		} ;
 
@@ -520,75 +836,182 @@ sinc_mono_vari_process (SRC_STATE *state, SRC_DATA *data)
 	return SRC_ERR_NO_ERROR ;
 } /* sinc_mono_vari_process */
 
-static inline void
-calc_output_stereo (SINC_FILTER *filter, int channels, increment_t increment, increment_t start_filter_index, double scale, float * output)
-{	double		fraction, left [2], right [2], icoeff ;
-	increment_t	filter_index, max_filter_index ;
-	int			data_index, coeff_count, indx ;
+static void
+calc_output_stereo (SINC_FILTER *filter, increment_t increment, increment_t start_filter_index, int base_count, increment_t base_rem, double scale, float * SINC_RESTRICT output)
+{	const coeff_t * SINC_RESTRICT coeffs = filter->coeffs ;
+	const float * SINC_RESTRICT buf = filter->buffer ;
+	increment_t	fi_l, fi_r, r0 ;
+	int			data_l, data_r, coeff_count_l, coeff_count_r, steps, n_l, n_r, common ;
 
-	/* Convert input parameters into fixed point. */
-	max_filter_index = int_to_fp (filter->coeff_half_len) ;
+	coeff_count_l = (start_filter_index <= base_rem) ? base_count : (base_count - 1) ;
+	fi_l = start_filter_index + coeff_count_l * increment ;
+	data_l = filter->b_current - 2 * coeff_count_l ;
+	steps = 0 ;
 
-	/* First apply the left half of the filter. */
-	filter_index = start_filter_index ;
-	coeff_count = (max_filter_index - filter_index) / increment ;
-	filter_index = filter_index + coeff_count * increment ;
-	data_index = filter->b_current - channels * coeff_count ;
-
-	if (data_index < 0) /* Avoid underflow access to filter->buffer. */
-	{	int steps = int_div_ceil (-data_index, 2) ;
-		/* If the assert triggers we would have to take care not to underflow/overflow */
-		assert (steps <= int_div_ceil (filter_index, increment)) ;
-		filter_index -= increment * steps ;
-		data_index += steps * 2;
+	if (data_l < 0) /* Avoid underflow access to filter->buffer. */
+	{	steps = int_div_ceil (-data_l, 2) ;
+		assert (steps <= int_div_ceil (fi_l, increment)) ;
+		fi_l -= increment * steps ;
+		data_l += steps * 2 ;
 	}
-	left [0] = left [1] = 0.0 ;
-	while (filter_index >= MAKE_INCREMENT_T (0))
-	{	fraction = fp_to_double (filter_index) ;
-		indx = fp_to_int (filter_index) ;
-		assert (indx >= 0 && indx + 1 < filter->coeff_half_len + 2) ;
-		icoeff = filter->coeffs [indx] + fraction * (filter->coeffs [indx + 1] - filter->coeffs [indx]) ;
-		assert (data_index >= 0 && data_index + 1 < filter->b_len) ;
-		assert (data_index + 1 < filter->b_end) ;
-		for (int ch = 0; ch < 2; ch++)
-			left [ch] += icoeff * filter->buffer [data_index + ch] ;
+	n_l = (fi_l >= MAKE_INCREMENT_T (0)) ? (coeff_count_l - steps + 1 + (start_filter_index >= increment ? 1 : 0)) : 0 ;
 
-		filter_index -= increment ;
-		data_index = data_index + 2 ;
+	r0 = increment - start_filter_index ;
+	coeff_count_r = (r0 <= base_rem) ? base_count : (base_count - 1) ;
+	fi_r = r0 + coeff_count_r * increment ;
+	data_r = filter->b_current + 2 * (1 + coeff_count_r) ;
+	n_r = (r0 > MAKE_INCREMENT_T (0)) ? (coeff_count_r + 1) : MAX (coeff_count_r, 1) ;
+
+	common = MIN (n_l, n_r) ;
+
+#if SINC_USE_SSE2
+	__m128d lv = _mm_setzero_pd () ;
+	__m128d rv = _mm_setzero_pd () ;
+
+	if (fp_fraction_part (increment) == 0)
+	{	int int_inc = fp_to_int (increment) ;
+		double frac_l = (n_l > 0) ? fp_to_double (fi_l) : 0.0 ;
+		double frac_r = fp_to_double (fi_r) ;
+		int indx_l = fp_to_int (fi_l) ;
+		int indx_r = fp_to_int (fi_r) ;
+
+		for (int k = 0 ; k < common ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l)) ;
+			__m128d icr = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r)) ;
+			lv = _mm_add_pd (lv, _mm_mul_pd (icl, sinc_load_f32x2_as_f64x2 (buf + data_l))) ;
+			rv = _mm_add_pd (rv, _mm_mul_pd (icr, sinc_load_f32x2_as_f64x2 (buf + data_r))) ;
+			indx_l -= int_inc ;
+			indx_r -= int_inc ;
+			data_l += 2 ;
+			data_r -= 2 ;
+			} ;
+
+		for (int k = common ; k < n_l ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l)) ;
+			lv = _mm_add_pd (lv, _mm_mul_pd (icl, sinc_load_f32x2_as_f64x2 (buf + data_l))) ;
+			indx_l -= int_inc ;
+			data_l += 2 ;
+			} ;
+
+		for (int k = common ; k < n_r ; k++)
+		{	__m128d icr = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r)) ;
+			rv = _mm_add_pd (rv, _mm_mul_pd (icr, sinc_load_f32x2_as_f64x2 (buf + data_r))) ;
+			indx_r -= int_inc ;
+			data_r -= 2 ;
+			} ;
+		}
+	else
+	{	for (int k = 0 ; k < common ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_l)) ;
+			__m128d icr = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_r)) ;
+			lv = _mm_add_pd (lv, _mm_mul_pd (icl, sinc_load_f32x2_as_f64x2 (buf + data_l))) ;
+			rv = _mm_add_pd (rv, _mm_mul_pd (icr, sinc_load_f32x2_as_f64x2 (buf + data_r))) ;
+			fi_l -= increment ;
+			fi_r -= increment ;
+			data_l += 2 ;
+			data_r -= 2 ;
+			} ;
+
+		for (int k = common ; k < n_l ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_l)) ;
+			lv = _mm_add_pd (lv, _mm_mul_pd (icl, sinc_load_f32x2_as_f64x2 (buf + data_l))) ;
+			fi_l -= increment ;
+			data_l += 2 ;
+			} ;
+
+		for (int k = common ; k < n_r ; k++)
+		{	__m128d icr = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_r)) ;
+			rv = _mm_add_pd (rv, _mm_mul_pd (icr, sinc_load_f32x2_as_f64x2 (buf + data_r))) ;
+			fi_r -= increment ;
+			data_r -= 2 ;
+			} ;
 		} ;
 
-	/* Now apply the right half of the filter. */
-	filter_index = increment - start_filter_index ;
-	coeff_count = (max_filter_index - filter_index) / increment ;
-	filter_index = filter_index + coeff_count * increment ;
-	data_index = filter->b_current + channels * (1 + coeff_count) ;
+	__m128d res = _mm_mul_pd (_mm_set1_pd (scale), _mm_add_pd (lv, rv)) ;
+	__m128 out_f = _mm_cvtpd_ps (res) ;
+	_mm_storel_pi ((__m64 *) output, out_f) ;
+#else
+	double left [2] = { 0.0, 0.0 } ;
+	double right [2] = { 0.0, 0.0 } ;
 
-	right [0] = right [1] = 0.0 ;
-	do
-	{	fraction = fp_to_double (filter_index) ;
-		indx = fp_to_int (filter_index) ;
-		assert (indx >= 0 && indx + 1 < filter->coeff_half_len + 2) ;
-		icoeff = filter->coeffs [indx] + fraction * (filter->coeffs [indx + 1] - filter->coeffs [indx]) ;
-		assert (data_index >= 0 && data_index + 1 < filter->b_len) ;
-		assert (data_index + 1 < filter->b_end) ;
-		for (int ch = 0; ch < 2; ch++)
-			right [ch] += icoeff * filter->buffer [data_index + ch] ;
+	if (fp_fraction_part (increment) == 0)
+	{	int int_inc = fp_to_int (increment) ;
+		double frac_l = (n_l > 0) ? fp_to_double (fi_l) : 0.0 ;
+		double frac_r = fp_to_double (fi_r) ;
+		int indx_l = fp_to_int (fi_l) ;
+		int indx_r = fp_to_int (fi_r) ;
 
-		filter_index -= increment ;
-		data_index = data_index - 2 ;
+		for (int k = 0 ; k < common ; k++)
+		{	double icl = sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l) ;
+			double icr = sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r) ;
+			left [0] += icl * buf [data_l] ;
+			left [1] += icl * buf [data_l + 1] ;
+			right [0] += icr * buf [data_r] ;
+			right [1] += icr * buf [data_r + 1] ;
+			indx_l -= int_inc ;
+			indx_r -= int_inc ;
+			data_l += 2 ;
+			data_r -= 2 ;
+			} ;
+
+		for (int k = common ; k < n_l ; k++)
+		{	double icl = sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l) ;
+			left [0] += icl * buf [data_l] ;
+			left [1] += icl * buf [data_l + 1] ;
+			indx_l -= int_inc ;
+			data_l += 2 ;
+			} ;
+
+		for (int k = common ; k < n_r ; k++)
+		{	double icr = sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r) ;
+			right [0] += icr * buf [data_r] ;
+			right [1] += icr * buf [data_r + 1] ;
+			indx_r -= int_inc ;
+			data_r -= 2 ;
+			} ;
 		}
-	while (filter_index > MAKE_INCREMENT_T (0)) ;
+	else
+	{	for (int k = 0 ; k < common ; k++)
+		{	double icl = sinc_lerp_coeff (coeffs, fi_l) ;
+			double icr = sinc_lerp_coeff (coeffs, fi_r) ;
+			left [0] += icl * buf [data_l] ;
+			left [1] += icl * buf [data_l + 1] ;
+			right [0] += icr * buf [data_r] ;
+			right [1] += icr * buf [data_r + 1] ;
+			fi_l -= increment ;
+			fi_r -= increment ;
+			data_l += 2 ;
+			data_r -= 2 ;
+			} ;
 
-	for (int ch = 0; ch < 2; ch++)
-		output [ch] = (float) (scale * (left [ch] + right [ch])) ;
+		for (int k = common ; k < n_l ; k++)
+		{	double icl = sinc_lerp_coeff (coeffs, fi_l) ;
+			left [0] += icl * buf [data_l] ;
+			left [1] += icl * buf [data_l + 1] ;
+			fi_l -= increment ;
+			data_l += 2 ;
+			} ;
+
+		for (int k = common ; k < n_r ; k++)
+		{	double icr = sinc_lerp_coeff (coeffs, fi_r) ;
+			right [0] += icr * buf [data_r] ;
+			right [1] += icr * buf [data_r + 1] ;
+			fi_r -= increment ;
+			data_r -= 2 ;
+			} ;
+		} ;
+
+	output [0] = (float) (scale * (left [0] + right [0])) ;
+	output [1] = (float) (scale * (left [1] + right [1])) ;
+#endif
 } /* calc_output_stereo */
 
 SRC_ERROR
 sinc_stereo_vari_process (SRC_STATE *state, SRC_DATA *data)
 {	SINC_FILTER *filter ;
-	double		input_index, src_ratio, count, float_increment, terminate, rem ;
-	increment_t	increment, start_filter_index ;
-	int			half_filter_chan_len, samples_in_hand ;
+	double		input_index, src_ratio, count, float_increment, terminate, rem, scale, inv_src_ratio ;
+	increment_t	increment, start_filter_index, max_filter_index, base_rem, last_increment ;
+	int			half_filter_chan_len, samples_in_hand, base_count, constant_ratio ;
 
 	if (state->private_data == NULL)
 		return SRC_ERR_NO_PRIVATE ;
@@ -619,22 +1042,32 @@ sinc_stereo_vari_process (SRC_STATE *state, SRC_DATA *data)
 	input_index = state->last_position ;
 
 	rem = fmod_one (input_index) ;
-	filter->b_current = (filter->b_current + state->channels * psf_lrint (input_index - rem)) % filter->b_len ;
+	filter->b_current = sinc_advance_current (filter->b_current, 2 * psf_lrint (input_index - rem), filter->b_len) ;
 	input_index = rem ;
 
 	terminate = 1.0 / src_ratio + 1e-20 ;
+
+	max_filter_index = int_to_fp (filter->coeff_half_len) ;
+	constant_ratio = (fabs (state->last_ratio - data->src_ratio) <= 1e-10) ;
+	inv_src_ratio = 1.0 / src_ratio ;
+	float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
+	increment = double_to_fp (float_increment) ;
+	scale = float_increment / filter->index_inc ;
+	base_count = max_filter_index / increment ;
+	base_rem = max_filter_index - base_count * increment ;
+	last_increment = increment ;
 
 	/* Main processing loop. */
 	while (filter->out_gen < filter->out_count)
 	{
 		/* Need to reload buffer? */
-		samples_in_hand = (filter->b_end - filter->b_current + filter->b_len) % filter->b_len ;
+		samples_in_hand = sinc_samples_in_hand (filter->b_end, filter->b_current, filter->b_len) ;
 
 		if (samples_in_hand <= half_filter_chan_len)
 		{	if ((state->error = prepare_data (filter, state->channels, data, half_filter_chan_len)) != 0)
 				return state->error ;
 
-			samples_in_hand = (filter->b_end - filter->b_current + filter->b_len) % filter->b_len ;
+			samples_in_hand = sinc_samples_in_hand (filter->b_end, filter->b_current, filter->b_len) ;
 			if (samples_in_hand <= half_filter_chan_len)
 				break ;
 			} ;
@@ -645,22 +1078,29 @@ sinc_stereo_vari_process (SRC_STATE *state, SRC_DATA *data)
 				break ;
 			} ;
 
-		if (filter->out_count > 0 && fabs (state->last_ratio - data->src_ratio) > 1e-10)
-			src_ratio = state->last_ratio + filter->out_gen * (data->src_ratio - state->last_ratio) / filter->out_count ;
-
-		float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
-		increment = double_to_fp (float_increment) ;
+		if (!constant_ratio && filter->out_count > 0)
+		{	src_ratio = state->last_ratio + filter->out_gen * (data->src_ratio - state->last_ratio) / filter->out_count ;
+			inv_src_ratio = 1.0 / src_ratio ;
+			float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
+			increment = double_to_fp (float_increment) ;
+			scale = float_increment / filter->index_inc ;
+			if (increment != last_increment)
+			{	base_count = max_filter_index / increment ;
+				base_rem = max_filter_index - base_count * increment ;
+				last_increment = increment ;
+				} ;
+			} ;
 
 		start_filter_index = double_to_fp (input_index * float_increment) ;
 
-		calc_output_stereo (filter, state->channels, increment, start_filter_index, float_increment / filter->index_inc, data->data_out + filter->out_gen) ;
+		calc_output_stereo (filter, increment, start_filter_index, base_count, base_rem, scale, data->data_out + filter->out_gen) ;
 		filter->out_gen += 2 ;
 
 		/* Figure out the next index. */
-		input_index += 1.0 / src_ratio ;
+		input_index += inv_src_ratio ;
 		rem = fmod_one (input_index) ;
 
-		filter->b_current = (filter->b_current + state->channels * psf_lrint (input_index - rem)) % filter->b_len ;
+		filter->b_current = sinc_advance_current (filter->b_current, 2 * psf_lrint (input_index - rem), filter->b_len) ;
 		input_index = rem ;
 		} ;
 
@@ -675,76 +1115,180 @@ sinc_stereo_vari_process (SRC_STATE *state, SRC_DATA *data)
 	return SRC_ERR_NO_ERROR ;
 } /* sinc_stereo_vari_process */
 
-static inline void
-calc_output_quad (SINC_FILTER *filter, int channels, increment_t increment, increment_t start_filter_index, double scale, float * output)
-{	double		fraction, left [4], right [4], icoeff ;
-	increment_t	filter_index, max_filter_index ;
-	int			data_index, coeff_count, indx ;
+static void
+calc_output_quad (SINC_FILTER *filter, increment_t increment, increment_t start_filter_index, int base_count, increment_t base_rem, double scale, float * SINC_RESTRICT output)
+{	const coeff_t * SINC_RESTRICT coeffs = filter->coeffs ;
+	const float * SINC_RESTRICT buf = filter->buffer ;
+	increment_t	fi_l, fi_r, r0 ;
+	int			data_l, data_r, coeff_count_l, coeff_count_r, steps, n_l, n_r ;
 
-	/* Convert input parameters into fixed point. */
-	max_filter_index = int_to_fp (filter->coeff_half_len) ;
+	coeff_count_l = (start_filter_index <= base_rem) ? base_count : (base_count - 1) ;
+	fi_l = start_filter_index + coeff_count_l * increment ;
+	data_l = filter->b_current - 4 * coeff_count_l ;
+	steps = 0 ;
 
-	/* First apply the left half of the filter. */
-	filter_index = start_filter_index ;
-	coeff_count = (max_filter_index - filter_index) / increment ;
-	filter_index = filter_index + coeff_count * increment ;
-	data_index = filter->b_current - channels * coeff_count ;
-
-	if (data_index < 0) /* Avoid underflow access to filter->buffer. */
-	{	int steps = int_div_ceil (-data_index, 4) ;
-		/* If the assert triggers we would have to take care not to underflow/overflow */
-		assert (steps <= int_div_ceil (filter_index, increment)) ;
-		filter_index -= increment * steps ;
-		data_index += steps * 4;
+	if (data_l < 0) /* Avoid underflow access to filter->buffer. */
+	{	steps = int_div_ceil (-data_l, 4) ;
+		assert (steps <= int_div_ceil (fi_l, increment)) ;
+		fi_l -= increment * steps ;
+		data_l += steps * 4 ;
 	}
-	left [0] = left [1] = left [2] = left [3] = 0.0 ;
-	while (filter_index >= MAKE_INCREMENT_T (0))
-	{	fraction = fp_to_double (filter_index) ;
-		indx = fp_to_int (filter_index) ;
-		assert (indx >= 0 && indx + 1 < filter->coeff_half_len + 2) ;
-		icoeff = filter->coeffs [indx] + fraction * (filter->coeffs [indx + 1] - filter->coeffs [indx]) ;
-		assert (data_index >= 0 && data_index + 3 < filter->b_len) ;
-		assert (data_index + 3 < filter->b_end) ;
-		for (int ch = 0; ch < 4; ch++)
-			left [ch] += icoeff * filter->buffer [data_index + ch] ;
+	n_l = (fi_l >= MAKE_INCREMENT_T (0)) ? (coeff_count_l - steps + 1 + (start_filter_index >= increment ? 1 : 0)) : 0 ;
 
-		filter_index -= increment ;
-		data_index = data_index + 4 ;
+	r0 = increment - start_filter_index ;
+	coeff_count_r = (r0 <= base_rem) ? base_count : (base_count - 1) ;
+	fi_r = r0 + coeff_count_r * increment ;
+	data_r = filter->b_current + 4 * (1 + coeff_count_r) ;
+	n_r = (r0 > MAKE_INCREMENT_T (0)) ? (coeff_count_r + 1) : MAX (coeff_count_r, 1) ;
+
+#if SINC_USE_SSE2
+	__m128d l01 = _mm_setzero_pd (), l23 = _mm_setzero_pd () ;
+	__m128d r01 = _mm_setzero_pd (), r23 = _mm_setzero_pd () ;
+
+	if (fp_fraction_part (increment) == 0)
+	{	int int_inc = fp_to_int (increment) ;
+		double frac_l = (n_l > 0) ? fp_to_double (fi_l) : 0.0 ;
+		double frac_r = fp_to_double (fi_r) ;
+		int indx_l = fp_to_int (fi_l) ;
+		int indx_r = fp_to_int (fi_r) ;
+		int common = MIN (n_l, n_r) ;
+
+		for (int k = 0 ; k < common ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l)) ;
+			__m128d icr = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r)) ;
+			__m128d sl01, sl23, sr01, sr23 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l, &sl01, &sl23) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r, &sr01, &sr23) ;
+			l01 = _mm_add_pd (l01, _mm_mul_pd (icl, sl01)) ;
+			l23 = _mm_add_pd (l23, _mm_mul_pd (icl, sl23)) ;
+			r01 = _mm_add_pd (r01, _mm_mul_pd (icr, sr01)) ;
+			r23 = _mm_add_pd (r23, _mm_mul_pd (icr, sr23)) ;
+			indx_l -= int_inc ;
+			indx_r -= int_inc ;
+			data_l += 4 ;
+			data_r -= 4 ;
+			} ;
+
+		for (int k = common ; k < n_l ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l)) ;
+			__m128d sl01, sl23 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l, &sl01, &sl23) ;
+			l01 = _mm_add_pd (l01, _mm_mul_pd (icl, sl01)) ;
+			l23 = _mm_add_pd (l23, _mm_mul_pd (icl, sl23)) ;
+			indx_l -= int_inc ;
+			data_l += 4 ;
+			} ;
+
+		for (int k = common ; k < n_r ; k++)
+		{	__m128d icr = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r)) ;
+			__m128d sr01, sr23 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r, &sr01, &sr23) ;
+			r01 = _mm_add_pd (r01, _mm_mul_pd (icr, sr01)) ;
+			r23 = _mm_add_pd (r23, _mm_mul_pd (icr, sr23)) ;
+			indx_r -= int_inc ;
+			data_r -= 4 ;
+			} ;
+		}
+	else
+	{	int common = MIN (n_l, n_r) ;
+
+		for (int k = 0 ; k < common ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_l)) ;
+			__m128d icr = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_r)) ;
+			__m128d sl01, sl23, sr01, sr23 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l, &sl01, &sl23) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r, &sr01, &sr23) ;
+			l01 = _mm_add_pd (l01, _mm_mul_pd (icl, sl01)) ;
+			l23 = _mm_add_pd (l23, _mm_mul_pd (icl, sl23)) ;
+			r01 = _mm_add_pd (r01, _mm_mul_pd (icr, sr01)) ;
+			r23 = _mm_add_pd (r23, _mm_mul_pd (icr, sr23)) ;
+			fi_l -= increment ;
+			fi_r -= increment ;
+			data_l += 4 ;
+			data_r -= 4 ;
+			} ;
+
+		for (int k = common ; k < n_l ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_l)) ;
+			__m128d sl01, sl23 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l, &sl01, &sl23) ;
+			l01 = _mm_add_pd (l01, _mm_mul_pd (icl, sl01)) ;
+			l23 = _mm_add_pd (l23, _mm_mul_pd (icl, sl23)) ;
+			fi_l -= increment ;
+			data_l += 4 ;
+			} ;
+
+		for (int k = common ; k < n_r ; k++)
+		{	__m128d icr = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_r)) ;
+			__m128d sr01, sr23 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r, &sr01, &sr23) ;
+			r01 = _mm_add_pd (r01, _mm_mul_pd (icr, sr01)) ;
+			r23 = _mm_add_pd (r23, _mm_mul_pd (icr, sr23)) ;
+			fi_r -= increment ;
+			data_r -= 4 ;
+			} ;
 		} ;
 
-	/* Now apply the right half of the filter. */
-	filter_index = increment - start_filter_index ;
-	coeff_count = (max_filter_index - filter_index) / increment ;
-	filter_index = filter_index + coeff_count * increment ;
-	data_index = filter->b_current + channels * (1 + coeff_count) ;
+	__m128d sv = _mm_set1_pd (scale) ;
+	__m128 o01 = _mm_cvtpd_ps (_mm_mul_pd (sv, _mm_add_pd (l01, r01))) ;
+	__m128 o23 = _mm_cvtpd_ps (_mm_mul_pd (sv, _mm_add_pd (l23, r23))) ;
+	_mm_storeu_ps (output, _mm_movelh_ps (o01, o23)) ;
+#else
+	double left [4] = { 0.0, 0.0, 0.0, 0.0 } ;
+	double right [4] = { 0.0, 0.0, 0.0, 0.0 } ;
 
-	right [0] = right [1] = right [2] = right [3] = 0.0 ;
-	do
-	{	fraction = fp_to_double (filter_index) ;
-		indx = fp_to_int (filter_index) ;
-		assert (indx >= 0 && indx + 1 < filter->coeff_half_len + 2) ;
-		icoeff = filter->coeffs [indx] + fraction * (filter->coeffs [indx + 1] - filter->coeffs [indx]) ;
-		assert (data_index >= 0 && data_index + 3 < filter->b_len) ;
-		assert (data_index + 3 < filter->b_end) ;
-		for (int ch = 0; ch < 4; ch++)
-			right [ch] += icoeff * filter->buffer [data_index + ch] ;
+	if (fp_fraction_part (increment) == 0)
+	{	int int_inc = fp_to_int (increment) ;
+		double frac_l = (n_l > 0) ? fp_to_double (fi_l) : 0.0 ;
+		double frac_r = fp_to_double (fi_r) ;
+		int indx_l = fp_to_int (fi_l) ;
+		int indx_r = fp_to_int (fi_r) ;
 
+		for (int k = 0 ; k < n_l ; k++)
+		{	double icl = sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l) ;
+			for (int ch = 0 ; ch < 4 ; ch++)
+				left [ch] += icl * buf [data_l + ch] ;
+			indx_l -= int_inc ;
+			data_l += 4 ;
+			} ;
 
-		filter_index -= increment ;
-		data_index = data_index - 4 ;
+		for (int k = 0 ; k < n_r ; k++)
+		{	double icr = sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r) ;
+			for (int ch = 0 ; ch < 4 ; ch++)
+				right [ch] += icr * buf [data_r + ch] ;
+			indx_r -= int_inc ;
+			data_r -= 4 ;
+			} ;
 		}
-	while (filter_index > MAKE_INCREMENT_T (0)) ;
+	else
+	{	for (int k = 0 ; k < n_l ; k++)
+		{	double icl = sinc_lerp_coeff (coeffs, fi_l) ;
+			for (int ch = 0 ; ch < 4 ; ch++)
+				left [ch] += icl * buf [data_l + ch] ;
+			fi_l -= increment ;
+			data_l += 4 ;
+			} ;
 
-	for (int ch = 0; ch < 4; ch++)
+		for (int k = 0 ; k < n_r ; k++)
+		{	double icr = sinc_lerp_coeff (coeffs, fi_r) ;
+			for (int ch = 0 ; ch < 4 ; ch++)
+				right [ch] += icr * buf [data_r + ch] ;
+			fi_r -= increment ;
+			data_r -= 4 ;
+			} ;
+		} ;
+
+	for (int ch = 0 ; ch < 4 ; ch++)
 		output [ch] = (float) (scale * (left [ch] + right [ch])) ;
+#endif
 } /* calc_output_quad */
 
 SRC_ERROR
 sinc_quad_vari_process (SRC_STATE *state, SRC_DATA *data)
 {	SINC_FILTER *filter ;
-	double		input_index, src_ratio, count, float_increment, terminate, rem ;
-	increment_t	increment, start_filter_index ;
-	int			half_filter_chan_len, samples_in_hand ;
+	double		input_index, src_ratio, count, float_increment, terminate, rem, scale, inv_src_ratio ;
+	increment_t	increment, start_filter_index, max_filter_index, base_rem, last_increment ;
+	int			half_filter_chan_len, samples_in_hand, base_count, constant_ratio ;
 
 	if (state->private_data == NULL)
 		return SRC_ERR_NO_PRIVATE ;
@@ -775,22 +1319,32 @@ sinc_quad_vari_process (SRC_STATE *state, SRC_DATA *data)
 	input_index = state->last_position ;
 
 	rem = fmod_one (input_index) ;
-	filter->b_current = (filter->b_current + state->channels * psf_lrint (input_index - rem)) % filter->b_len ;
+	filter->b_current = sinc_advance_current (filter->b_current, 4 * psf_lrint (input_index - rem), filter->b_len) ;
 	input_index = rem ;
 
 	terminate = 1.0 / src_ratio + 1e-20 ;
+
+	max_filter_index = int_to_fp (filter->coeff_half_len) ;
+	constant_ratio = (fabs (state->last_ratio - data->src_ratio) <= 1e-10) ;
+	inv_src_ratio = 1.0 / src_ratio ;
+	float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
+	increment = double_to_fp (float_increment) ;
+	scale = float_increment / filter->index_inc ;
+	base_count = max_filter_index / increment ;
+	base_rem = max_filter_index - base_count * increment ;
+	last_increment = increment ;
 
 	/* Main processing loop. */
 	while (filter->out_gen < filter->out_count)
 	{
 		/* Need to reload buffer? */
-		samples_in_hand = (filter->b_end - filter->b_current + filter->b_len) % filter->b_len ;
+		samples_in_hand = sinc_samples_in_hand (filter->b_end, filter->b_current, filter->b_len) ;
 
 		if (samples_in_hand <= half_filter_chan_len)
 		{	if ((state->error = prepare_data (filter, state->channels, data, half_filter_chan_len)) != 0)
 				return state->error ;
 
-			samples_in_hand = (filter->b_end - filter->b_current + filter->b_len) % filter->b_len ;
+			samples_in_hand = sinc_samples_in_hand (filter->b_end, filter->b_current, filter->b_len) ;
 			if (samples_in_hand <= half_filter_chan_len)
 				break ;
 			} ;
@@ -801,22 +1355,29 @@ sinc_quad_vari_process (SRC_STATE *state, SRC_DATA *data)
 				break ;
 			} ;
 
-		if (filter->out_count > 0 && fabs (state->last_ratio - data->src_ratio) > 1e-10)
-			src_ratio = state->last_ratio + filter->out_gen * (data->src_ratio - state->last_ratio) / filter->out_count ;
-
-		float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
-		increment = double_to_fp (float_increment) ;
+		if (!constant_ratio && filter->out_count > 0)
+		{	src_ratio = state->last_ratio + filter->out_gen * (data->src_ratio - state->last_ratio) / filter->out_count ;
+			inv_src_ratio = 1.0 / src_ratio ;
+			float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
+			increment = double_to_fp (float_increment) ;
+			scale = float_increment / filter->index_inc ;
+			if (increment != last_increment)
+			{	base_count = max_filter_index / increment ;
+				base_rem = max_filter_index - base_count * increment ;
+				last_increment = increment ;
+				} ;
+			} ;
 
 		start_filter_index = double_to_fp (input_index * float_increment) ;
 
-		calc_output_quad (filter, state->channels, increment, start_filter_index, float_increment / filter->index_inc, data->data_out + filter->out_gen) ;
+		calc_output_quad (filter, increment, start_filter_index, base_count, base_rem, scale, data->data_out + filter->out_gen) ;
 		filter->out_gen += 4 ;
 
 		/* Figure out the next index. */
-		input_index += 1.0 / src_ratio ;
+		input_index += inv_src_ratio ;
 		rem = fmod_one (input_index) ;
 
-		filter->b_current = (filter->b_current + state->channels * psf_lrint (input_index - rem)) % filter->b_len ;
+		filter->b_current = sinc_advance_current (filter->b_current, 4 * psf_lrint (input_index - rem), filter->b_len) ;
 		input_index = rem ;
 		} ;
 
@@ -831,75 +1392,188 @@ sinc_quad_vari_process (SRC_STATE *state, SRC_DATA *data)
 	return SRC_ERR_NO_ERROR ;
 } /* sinc_quad_vari_process */
 
-static inline void
-calc_output_hex (SINC_FILTER *filter, int channels, increment_t increment, increment_t start_filter_index, double scale, float * output)
-{	double		fraction, left [6], right [6], icoeff ;
-	increment_t	filter_index, max_filter_index ;
-	int			data_index, coeff_count, indx ;
+static void
+calc_output_hex (SINC_FILTER *filter, increment_t increment, increment_t start_filter_index, int base_count, increment_t base_rem, double scale, float * SINC_RESTRICT output)
+{	const coeff_t * SINC_RESTRICT coeffs = filter->coeffs ;
+	const float * SINC_RESTRICT buf = filter->buffer ;
+	increment_t	fi_l, fi_r, r0 ;
+	int			data_l, data_r, coeff_count_l, coeff_count_r, steps, n_l, n_r ;
 
-	/* Convert input parameters into fixed point. */
-	max_filter_index = int_to_fp (filter->coeff_half_len) ;
+	coeff_count_l = (start_filter_index <= base_rem) ? base_count : (base_count - 1) ;
+	fi_l = start_filter_index + coeff_count_l * increment ;
+	data_l = filter->b_current - 6 * coeff_count_l ;
+	steps = 0 ;
 
-	/* First apply the left half of the filter. */
-	filter_index = start_filter_index ;
-	coeff_count = (max_filter_index - filter_index) / increment ;
-	filter_index = filter_index + coeff_count * increment ;
-	data_index = filter->b_current - channels * coeff_count ;
-
-	if (data_index < 0) /* Avoid underflow access to filter->buffer. */
-	{	int steps = int_div_ceil (-data_index, 6) ;
-		/* If the assert triggers we would have to take care not to underflow/overflow */
-		assert (steps <= int_div_ceil (filter_index, increment)) ;
-		filter_index -= increment * steps ;
-		data_index += steps * 6;
+	if (data_l < 0) /* Avoid underflow access to filter->buffer. */
+	{	steps = int_div_ceil (-data_l, 6) ;
+		assert (steps <= int_div_ceil (fi_l, increment)) ;
+		fi_l -= increment * steps ;
+		data_l += steps * 6 ;
 	}
-	left [0] = left [1] = left [2] = left [3] = left [4] = left [5] = 0.0 ;
-	while (filter_index >= MAKE_INCREMENT_T (0))
-	{	fraction = fp_to_double (filter_index) ;
-		indx = fp_to_int (filter_index) ;
-		assert (indx >= 0 && indx + 1 < filter->coeff_half_len + 2) ;
-		icoeff = filter->coeffs [indx] + fraction * (filter->coeffs [indx + 1] - filter->coeffs [indx]) ;
-		assert (data_index >= 0 && data_index + 5 < filter->b_len) ;
-		assert (data_index + 5 < filter->b_end) ;
-		for (int ch = 0; ch < 6; ch++)
-			left [ch] += icoeff * filter->buffer [data_index + ch] ;
+	n_l = (fi_l >= MAKE_INCREMENT_T (0)) ? (coeff_count_l - steps + 1 + (start_filter_index >= increment ? 1 : 0)) : 0 ;
 
-		filter_index -= increment ;
-		data_index = data_index + 6 ;
+	r0 = increment - start_filter_index ;
+	coeff_count_r = (r0 <= base_rem) ? base_count : (base_count - 1) ;
+	fi_r = r0 + coeff_count_r * increment ;
+	data_r = filter->b_current + 6 * (1 + coeff_count_r) ;
+	n_r = (r0 > MAKE_INCREMENT_T (0)) ? (coeff_count_r + 1) : MAX (coeff_count_r, 1) ;
+
+#if SINC_USE_SSE2
+	__m128d l01 = _mm_setzero_pd (), l23 = _mm_setzero_pd (), l45 = _mm_setzero_pd () ;
+	__m128d r01 = _mm_setzero_pd (), r23 = _mm_setzero_pd (), r45 = _mm_setzero_pd () ;
+	int common = MIN (n_l, n_r) ;
+
+	if (fp_fraction_part (increment) == 0)
+	{	int int_inc = fp_to_int (increment) ;
+		double frac_l = (n_l > 0) ? fp_to_double (fi_l) : 0.0 ;
+		double frac_r = fp_to_double (fi_r) ;
+		int indx_l = fp_to_int (fi_l) ;
+		int indx_r = fp_to_int (fi_r) ;
+
+		for (int k = 0 ; k < common ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l)) ;
+			__m128d icr = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r)) ;
+			__m128d sl01, sl23, sr01, sr23 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l, &sl01, &sl23) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r, &sr01, &sr23) ;
+			l01 = _mm_add_pd (l01, _mm_mul_pd (icl, sl01)) ;
+			l23 = _mm_add_pd (l23, _mm_mul_pd (icl, sl23)) ;
+			l45 = _mm_add_pd (l45, _mm_mul_pd (icl, sinc_load_f32x2_as_f64x2 (buf + data_l + 4))) ;
+			r01 = _mm_add_pd (r01, _mm_mul_pd (icr, sr01)) ;
+			r23 = _mm_add_pd (r23, _mm_mul_pd (icr, sr23)) ;
+			r45 = _mm_add_pd (r45, _mm_mul_pd (icr, sinc_load_f32x2_as_f64x2 (buf + data_r + 4))) ;
+			indx_l -= int_inc ;
+			indx_r -= int_inc ;
+			data_l += 6 ;
+			data_r -= 6 ;
+			} ;
+
+		for (int k = common ; k < n_l ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l)) ;
+			__m128d s01, s23 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l, &s01, &s23) ;
+			l01 = _mm_add_pd (l01, _mm_mul_pd (icl, s01)) ;
+			l23 = _mm_add_pd (l23, _mm_mul_pd (icl, s23)) ;
+			l45 = _mm_add_pd (l45, _mm_mul_pd (icl, sinc_load_f32x2_as_f64x2 (buf + data_l + 4))) ;
+			indx_l -= int_inc ;
+			data_l += 6 ;
+			} ;
+
+		for (int k = common ; k < n_r ; k++)
+		{	__m128d icr = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r)) ;
+			__m128d s01, s23 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r, &s01, &s23) ;
+			r01 = _mm_add_pd (r01, _mm_mul_pd (icr, s01)) ;
+			r23 = _mm_add_pd (r23, _mm_mul_pd (icr, s23)) ;
+			r45 = _mm_add_pd (r45, _mm_mul_pd (icr, sinc_load_f32x2_as_f64x2 (buf + data_r + 4))) ;
+			indx_r -= int_inc ;
+			data_r -= 6 ;
+			} ;
+		}
+	else
+	{	for (int k = 0 ; k < common ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_l)) ;
+			__m128d icr = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_r)) ;
+			__m128d sl01, sl23, sr01, sr23 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l, &sl01, &sl23) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r, &sr01, &sr23) ;
+			l01 = _mm_add_pd (l01, _mm_mul_pd (icl, sl01)) ;
+			l23 = _mm_add_pd (l23, _mm_mul_pd (icl, sl23)) ;
+			l45 = _mm_add_pd (l45, _mm_mul_pd (icl, sinc_load_f32x2_as_f64x2 (buf + data_l + 4))) ;
+			r01 = _mm_add_pd (r01, _mm_mul_pd (icr, sr01)) ;
+			r23 = _mm_add_pd (r23, _mm_mul_pd (icr, sr23)) ;
+			r45 = _mm_add_pd (r45, _mm_mul_pd (icr, sinc_load_f32x2_as_f64x2 (buf + data_r + 4))) ;
+			fi_l -= increment ;
+			fi_r -= increment ;
+			data_l += 6 ;
+			data_r -= 6 ;
+			} ;
+
+		for (int k = common ; k < n_l ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_l)) ;
+			__m128d s01, s23 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l, &s01, &s23) ;
+			l01 = _mm_add_pd (l01, _mm_mul_pd (icl, s01)) ;
+			l23 = _mm_add_pd (l23, _mm_mul_pd (icl, s23)) ;
+			l45 = _mm_add_pd (l45, _mm_mul_pd (icl, sinc_load_f32x2_as_f64x2 (buf + data_l + 4))) ;
+			fi_l -= increment ;
+			data_l += 6 ;
+			} ;
+
+		for (int k = common ; k < n_r ; k++)
+		{	__m128d icr = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_r)) ;
+			__m128d s01, s23 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r, &s01, &s23) ;
+			r01 = _mm_add_pd (r01, _mm_mul_pd (icr, s01)) ;
+			r23 = _mm_add_pd (r23, _mm_mul_pd (icr, s23)) ;
+			r45 = _mm_add_pd (r45, _mm_mul_pd (icr, sinc_load_f32x2_as_f64x2 (buf + data_r + 4))) ;
+			fi_r -= increment ;
+			data_r -= 6 ;
+			} ;
 		} ;
 
-	/* Now apply the right half of the filter. */
-	filter_index = increment - start_filter_index ;
-	coeff_count = (max_filter_index - filter_index) / increment ;
-	filter_index = filter_index + coeff_count * increment ;
-	data_index = filter->b_current + channels * (1 + coeff_count) ;
+	__m128d sv = _mm_set1_pd (scale) ;
+	__m128 o01 = _mm_cvtpd_ps (_mm_mul_pd (sv, _mm_add_pd (l01, r01))) ;
+	__m128 o23 = _mm_cvtpd_ps (_mm_mul_pd (sv, _mm_add_pd (l23, r23))) ;
+	__m128 o45 = _mm_cvtpd_ps (_mm_mul_pd (sv, _mm_add_pd (l45, r45))) ;
+	_mm_storeu_ps (output, _mm_movelh_ps (o01, o23)) ;
+	_mm_storel_pi ((__m64 *) (output + 4), o45) ;
+#else
+	double left [6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 } ;
+	double right [6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 } ;
 
-	right [0] = right [1] = right [2] = right [3] = right [4] = right [5] = 0.0 ;
-	do
-	{	fraction = fp_to_double (filter_index) ;
-		indx = fp_to_int (filter_index) ;
-		assert (indx >= 0 && indx + 1 < filter->coeff_half_len + 2) ;
-		icoeff = filter->coeffs [indx] + fraction * (filter->coeffs [indx + 1] - filter->coeffs [indx]) ;
-		assert (data_index >= 0 && data_index + 5 < filter->b_len) ;
-		assert (data_index + 5 < filter->b_end) ;
-		for (int ch = 0; ch < 6; ch++)
-			right [ch] += icoeff * filter->buffer [data_index + ch] ;
+	if (fp_fraction_part (increment) == 0)
+	{	int int_inc = fp_to_int (increment) ;
+		double frac_l = (n_l > 0) ? fp_to_double (fi_l) : 0.0 ;
+		double frac_r = fp_to_double (fi_r) ;
+		int indx_l = fp_to_int (fi_l) ;
+		int indx_r = fp_to_int (fi_r) ;
 
-		filter_index -= increment ;
-		data_index = data_index - 6 ;
+		for (int k = 0 ; k < n_l ; k++)
+		{	double icl = sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l) ;
+			for (int ch = 0 ; ch < 6 ; ch++)
+				left [ch] += icl * buf [data_l + ch] ;
+			indx_l -= int_inc ;
+			data_l += 6 ;
+			} ;
+
+		for (int k = 0 ; k < n_r ; k++)
+		{	double icr = sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r) ;
+			for (int ch = 0 ; ch < 6 ; ch++)
+				right [ch] += icr * buf [data_r + ch] ;
+			indx_r -= int_inc ;
+			data_r -= 6 ;
+			} ;
 		}
-	while (filter_index > MAKE_INCREMENT_T (0)) ;
+	else
+	{	for (int k = 0 ; k < n_l ; k++)
+		{	double icl = sinc_lerp_coeff (coeffs, fi_l) ;
+			for (int ch = 0 ; ch < 6 ; ch++)
+				left [ch] += icl * buf [data_l + ch] ;
+			fi_l -= increment ;
+			data_l += 6 ;
+			} ;
 
-	for (int ch = 0; ch < 6; ch++)
+		for (int k = 0 ; k < n_r ; k++)
+		{	double icr = sinc_lerp_coeff (coeffs, fi_r) ;
+			for (int ch = 0 ; ch < 6 ; ch++)
+				right [ch] += icr * buf [data_r + ch] ;
+			fi_r -= increment ;
+			data_r -= 6 ;
+			} ;
+		} ;
+
+	for (int ch = 0 ; ch < 6 ; ch++)
 		output [ch] = (float) (scale * (left [ch] + right [ch])) ;
+#endif
 } /* calc_output_hex */
 
 SRC_ERROR
 sinc_hex_vari_process (SRC_STATE *state, SRC_DATA *data)
 {	SINC_FILTER *filter ;
-	double		input_index, src_ratio, count, float_increment, terminate, rem ;
-	increment_t	increment, start_filter_index ;
-	int			half_filter_chan_len, samples_in_hand ;
+	double		input_index, src_ratio, count, float_increment, terminate, rem, scale, inv_src_ratio ;
+	increment_t	increment, start_filter_index, max_filter_index, base_rem, last_increment ;
+	int			half_filter_chan_len, samples_in_hand, base_count, constant_ratio ;
 
 	if (state->private_data == NULL)
 		return SRC_ERR_NO_PRIVATE ;
@@ -930,22 +1604,32 @@ sinc_hex_vari_process (SRC_STATE *state, SRC_DATA *data)
 	input_index = state->last_position ;
 
 	rem = fmod_one (input_index) ;
-	filter->b_current = (filter->b_current + state->channels * psf_lrint (input_index - rem)) % filter->b_len ;
+	filter->b_current = sinc_advance_current (filter->b_current, 6 * psf_lrint (input_index - rem), filter->b_len) ;
 	input_index = rem ;
 
 	terminate = 1.0 / src_ratio + 1e-20 ;
+
+	max_filter_index = int_to_fp (filter->coeff_half_len) ;
+	constant_ratio = (fabs (state->last_ratio - data->src_ratio) <= 1e-10) ;
+	inv_src_ratio = 1.0 / src_ratio ;
+	float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
+	increment = double_to_fp (float_increment) ;
+	scale = float_increment / filter->index_inc ;
+	base_count = max_filter_index / increment ;
+	base_rem = max_filter_index - base_count * increment ;
+	last_increment = increment ;
 
 	/* Main processing loop. */
 	while (filter->out_gen < filter->out_count)
 	{
 		/* Need to reload buffer? */
-		samples_in_hand = (filter->b_end - filter->b_current + filter->b_len) % filter->b_len ;
+		samples_in_hand = sinc_samples_in_hand (filter->b_end, filter->b_current, filter->b_len) ;
 
 		if (samples_in_hand <= half_filter_chan_len)
 		{	if ((state->error = prepare_data (filter, state->channels, data, half_filter_chan_len)) != 0)
 				return state->error ;
 
-			samples_in_hand = (filter->b_end - filter->b_current + filter->b_len) % filter->b_len ;
+			samples_in_hand = sinc_samples_in_hand (filter->b_end, filter->b_current, filter->b_len) ;
 			if (samples_in_hand <= half_filter_chan_len)
 				break ;
 			} ;
@@ -956,22 +1640,29 @@ sinc_hex_vari_process (SRC_STATE *state, SRC_DATA *data)
 				break ;
 			} ;
 
-		if (filter->out_count > 0 && fabs (state->last_ratio - data->src_ratio) > 1e-10)
-			src_ratio = state->last_ratio + filter->out_gen * (data->src_ratio - state->last_ratio) / filter->out_count ;
-
-		float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
-		increment = double_to_fp (float_increment) ;
+		if (!constant_ratio && filter->out_count > 0)
+		{	src_ratio = state->last_ratio + filter->out_gen * (data->src_ratio - state->last_ratio) / filter->out_count ;
+			inv_src_ratio = 1.0 / src_ratio ;
+			float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
+			increment = double_to_fp (float_increment) ;
+			scale = float_increment / filter->index_inc ;
+			if (increment != last_increment)
+			{	base_count = max_filter_index / increment ;
+				base_rem = max_filter_index - base_count * increment ;
+				last_increment = increment ;
+				} ;
+			} ;
 
 		start_filter_index = double_to_fp (input_index * float_increment) ;
 
-		calc_output_hex (filter, state->channels, increment, start_filter_index, float_increment / filter->index_inc, data->data_out + filter->out_gen) ;
+		calc_output_hex (filter, increment, start_filter_index, base_count, base_rem, scale, data->data_out + filter->out_gen) ;
 		filter->out_gen += 6 ;
 
 		/* Figure out the next index. */
-		input_index += 1.0 / src_ratio ;
+		input_index += inv_src_ratio ;
 		rem = fmod_one (input_index) ;
 
-		filter->b_current = (filter->b_current + state->channels * psf_lrint (input_index - rem)) % filter->b_len ;
+		filter->b_current = sinc_advance_current (filter->b_current, 6 * psf_lrint (input_index - rem), filter->b_len) ;
 		input_index = rem ;
 		} ;
 
@@ -986,85 +1677,205 @@ sinc_hex_vari_process (SRC_STATE *state, SRC_DATA *data)
 	return SRC_ERR_NO_ERROR ;
 } /* sinc_hex_vari_process */
 
-static inline void
-calc_output_multi (SINC_FILTER *filter, increment_t increment, increment_t start_filter_index, int channels, double scale, float * output)
-{	double		fraction, icoeff ;
-	/* The following line is 1999 ISO Standard C. If your compiler complains, get a better compiler. */
-	double		*left, *right ;
-	increment_t	filter_index, max_filter_index ;
-	int			data_index, coeff_count, indx ;
+static void
+calc_output_oct (SINC_FILTER *filter, increment_t increment, increment_t start_filter_index, int base_count, increment_t base_rem, double scale, float * SINC_RESTRICT output)
+{	const coeff_t * SINC_RESTRICT coeffs = filter->coeffs ;
+	const float * SINC_RESTRICT buf = filter->buffer ;
+	increment_t	fi_l, fi_r, r0 ;
+	int			data_l, data_r, coeff_count_l, coeff_count_r, steps, n_l, n_r ;
 
-	left = filter->left_calc ;
-	right = filter->right_calc ;
+	coeff_count_l = (start_filter_index <= base_rem) ? base_count : (base_count - 1) ;
+	fi_l = start_filter_index + coeff_count_l * increment ;
+	data_l = filter->b_current - 8 * coeff_count_l ;
+	steps = 0 ;
 
-	/* Convert input parameters into fixed point. */
-	max_filter_index = int_to_fp (filter->coeff_half_len) ;
-
-	/* First apply the left half of the filter. */
-	filter_index = start_filter_index ;
-	coeff_count = (max_filter_index - filter_index) / increment ;
-	filter_index = filter_index + coeff_count * increment ;
-	data_index = filter->b_current - channels * coeff_count ;
-
-	if (data_index < 0) /* Avoid underflow access to filter->buffer. */
-	{	int steps = int_div_ceil (-data_index, channels) ;
-		/* If the assert triggers we would have to take care not to underflow/overflow */
-		assert (steps <= int_div_ceil (filter_index, increment)) ;
-		filter_index -= increment * steps ;
-		data_index += steps * channels ;
+	if (data_l < 0) /* Avoid underflow access to filter->buffer. */
+	{	steps = int_div_ceil (-data_l, 8) ;
+		assert (steps <= int_div_ceil (fi_l, increment)) ;
+		fi_l -= increment * steps ;
+		data_l += steps * 8 ;
 	}
+	n_l = (fi_l >= MAKE_INCREMENT_T (0)) ? (coeff_count_l - steps + 1 + (start_filter_index >= increment ? 1 : 0)) : 0 ;
 
-	memset (left, 0, sizeof (left [0]) * channels) ;
+	r0 = increment - start_filter_index ;
+	coeff_count_r = (r0 <= base_rem) ? base_count : (base_count - 1) ;
+	fi_r = r0 + coeff_count_r * increment ;
+	data_r = filter->b_current + 8 * (1 + coeff_count_r) ;
+	n_r = (r0 > MAKE_INCREMENT_T (0)) ? (coeff_count_r + 1) : MAX (coeff_count_r, 1) ;
 
-	while (filter_index >= MAKE_INCREMENT_T (0))
-	{	fraction = fp_to_double (filter_index) ;
-		indx = fp_to_int (filter_index) ;
-		assert (indx >= 0 && indx + 1 < filter->coeff_half_len + 2) ;
-		icoeff = filter->coeffs [indx] + fraction * (filter->coeffs [indx + 1] - filter->coeffs [indx]) ;
+#if SINC_USE_SSE2
+	__m128d l01 = _mm_setzero_pd (), l23 = _mm_setzero_pd (), l45 = _mm_setzero_pd (), l67 = _mm_setzero_pd () ;
+	__m128d r01 = _mm_setzero_pd (), r23 = _mm_setzero_pd (), r45 = _mm_setzero_pd (), r67 = _mm_setzero_pd () ;
+	int common = MIN (n_l, n_r) ;
 
-		assert (data_index >= 0 && data_index + channels - 1 < filter->b_len) ;
-		assert (data_index + channels - 1 < filter->b_end) ;
-		for (int ch = 0; ch < channels; ch++)
-			left [ch] += icoeff * filter->buffer [data_index + ch] ;
+	if (fp_fraction_part (increment) == 0)
+	{	int int_inc = fp_to_int (increment) ;
+		double frac_l = (n_l > 0) ? fp_to_double (fi_l) : 0.0 ;
+		double frac_r = fp_to_double (fi_r) ;
+		int indx_l = fp_to_int (fi_l) ;
+		int indx_r = fp_to_int (fi_r) ;
 
-		filter_index -= increment ;
-		data_index = data_index + channels ;
+		for (int k = 0 ; k < common ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l)) ;
+			__m128d icr = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r)) ;
+			__m128d s01, s23, s45, s67 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l, &s01, &s23) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l + 4, &s45, &s67) ;
+			l01 = _mm_add_pd (l01, _mm_mul_pd (icl, s01)) ;
+			l23 = _mm_add_pd (l23, _mm_mul_pd (icl, s23)) ;
+			l45 = _mm_add_pd (l45, _mm_mul_pd (icl, s45)) ;
+			l67 = _mm_add_pd (l67, _mm_mul_pd (icl, s67)) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r, &s01, &s23) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r + 4, &s45, &s67) ;
+			r01 = _mm_add_pd (r01, _mm_mul_pd (icr, s01)) ;
+			r23 = _mm_add_pd (r23, _mm_mul_pd (icr, s23)) ;
+			r45 = _mm_add_pd (r45, _mm_mul_pd (icr, s45)) ;
+			r67 = _mm_add_pd (r67, _mm_mul_pd (icr, s67)) ;
+			indx_l -= int_inc ;
+			indx_r -= int_inc ;
+			data_l += 8 ;
+			data_r -= 8 ;
+			} ;
+
+		for (int k = common ; k < n_l ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l)) ;
+			__m128d s01, s23, s45, s67 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l, &s01, &s23) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l + 4, &s45, &s67) ;
+			l01 = _mm_add_pd (l01, _mm_mul_pd (icl, s01)) ;
+			l23 = _mm_add_pd (l23, _mm_mul_pd (icl, s23)) ;
+			l45 = _mm_add_pd (l45, _mm_mul_pd (icl, s45)) ;
+			l67 = _mm_add_pd (l67, _mm_mul_pd (icl, s67)) ;
+			indx_l -= int_inc ;
+			data_l += 8 ;
+			} ;
+
+		for (int k = common ; k < n_r ; k++)
+		{	__m128d icr = _mm_set1_pd (sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r)) ;
+			__m128d s01, s23, s45, s67 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r, &s01, &s23) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r + 4, &s45, &s67) ;
+			r01 = _mm_add_pd (r01, _mm_mul_pd (icr, s01)) ;
+			r23 = _mm_add_pd (r23, _mm_mul_pd (icr, s23)) ;
+			r45 = _mm_add_pd (r45, _mm_mul_pd (icr, s45)) ;
+			r67 = _mm_add_pd (r67, _mm_mul_pd (icr, s67)) ;
+			indx_r -= int_inc ;
+			data_r -= 8 ;
+			} ;
+		}
+	else
+	{	for (int k = 0 ; k < common ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_l)) ;
+			__m128d icr = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_r)) ;
+			__m128d s01, s23, s45, s67 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l, &s01, &s23) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l + 4, &s45, &s67) ;
+			l01 = _mm_add_pd (l01, _mm_mul_pd (icl, s01)) ;
+			l23 = _mm_add_pd (l23, _mm_mul_pd (icl, s23)) ;
+			l45 = _mm_add_pd (l45, _mm_mul_pd (icl, s45)) ;
+			l67 = _mm_add_pd (l67, _mm_mul_pd (icl, s67)) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r, &s01, &s23) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r + 4, &s45, &s67) ;
+			r01 = _mm_add_pd (r01, _mm_mul_pd (icr, s01)) ;
+			r23 = _mm_add_pd (r23, _mm_mul_pd (icr, s23)) ;
+			r45 = _mm_add_pd (r45, _mm_mul_pd (icr, s45)) ;
+			r67 = _mm_add_pd (r67, _mm_mul_pd (icr, s67)) ;
+			fi_l -= increment ;
+			fi_r -= increment ;
+			data_l += 8 ;
+			data_r -= 8 ;
+			} ;
+
+		for (int k = common ; k < n_l ; k++)
+		{	__m128d icl = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_l)) ;
+			__m128d s01, s23, s45, s67 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l, &s01, &s23) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_l + 4, &s45, &s67) ;
+			l01 = _mm_add_pd (l01, _mm_mul_pd (icl, s01)) ;
+			l23 = _mm_add_pd (l23, _mm_mul_pd (icl, s23)) ;
+			l45 = _mm_add_pd (l45, _mm_mul_pd (icl, s45)) ;
+			l67 = _mm_add_pd (l67, _mm_mul_pd (icl, s67)) ;
+			fi_l -= increment ;
+			data_l += 8 ;
+			} ;
+
+		for (int k = common ; k < n_r ; k++)
+		{	__m128d icr = _mm_set1_pd (sinc_lerp_coeff (coeffs, fi_r)) ;
+			__m128d s01, s23, s45, s67 ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r, &s01, &s23) ;
+			sinc_load_f32x4_as_f64x2 (buf + data_r + 4, &s45, &s67) ;
+			r01 = _mm_add_pd (r01, _mm_mul_pd (icr, s01)) ;
+			r23 = _mm_add_pd (r23, _mm_mul_pd (icr, s23)) ;
+			r45 = _mm_add_pd (r45, _mm_mul_pd (icr, s45)) ;
+			r67 = _mm_add_pd (r67, _mm_mul_pd (icr, s67)) ;
+			fi_r -= increment ;
+			data_r -= 8 ;
+			} ;
 		} ;
 
-	/* Now apply the right half of the filter. */
-	filter_index = increment - start_filter_index ;
-	coeff_count = (max_filter_index - filter_index) / increment ;
-	filter_index = filter_index + coeff_count * increment ;
-	data_index = filter->b_current + channels * (1 + coeff_count) ;
+	__m128d sv = _mm_set1_pd (scale) ;
+	__m128 o01 = _mm_cvtpd_ps (_mm_mul_pd (sv, _mm_add_pd (l01, r01))) ;
+	__m128 o23 = _mm_cvtpd_ps (_mm_mul_pd (sv, _mm_add_pd (l23, r23))) ;
+	__m128 o45 = _mm_cvtpd_ps (_mm_mul_pd (sv, _mm_add_pd (l45, r45))) ;
+	__m128 o67 = _mm_cvtpd_ps (_mm_mul_pd (sv, _mm_add_pd (l67, r67))) ;
+	_mm_storeu_ps (output, _mm_movelh_ps (o01, o23)) ;
+	_mm_storeu_ps (output + 4, _mm_movelh_ps (o45, o67)) ;
+#else
+	double left [8] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 } ;
+	double right [8] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 } ;
 
-	memset (right, 0, sizeof (right [0]) * channels) ;
-	do
-	{	fraction = fp_to_double (filter_index) ;
-		indx = fp_to_int (filter_index) ;
-		assert (indx >= 0 && indx + 1 < filter->coeff_half_len + 2) ;
-		icoeff = filter->coeffs [indx] + fraction * (filter->coeffs [indx + 1] - filter->coeffs [indx]) ;
-		assert (data_index >= 0 && data_index + channels - 1 < filter->b_len) ;
-		assert (data_index + channels - 1 < filter->b_end) ;
-		for (int ch = 0; ch < channels; ch++)
-			right [ch] += icoeff * filter->buffer [data_index + ch] ;
+	if (fp_fraction_part (increment) == 0)
+	{	int int_inc = fp_to_int (increment) ;
+		double frac_l = (n_l > 0) ? fp_to_double (fi_l) : 0.0 ;
+		double frac_r = fp_to_double (fi_r) ;
+		int indx_l = fp_to_int (fi_l) ;
+		int indx_r = fp_to_int (fi_r) ;
 
-		filter_index -= increment ;
-		data_index = data_index - channels ;
+		for (int k = 0 ; k < n_l ; k++)
+		{	double icl = sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l) ;
+			for (int ch = 0 ; ch < 8 ; ch++)
+				left [ch] += icl * buf [data_l + ch] ;
+			indx_l -= int_inc ;
+			data_l += 8 ;
+			} ;
+
+		for (int k = 0 ; k < n_r ; k++)
+		{	double icr = sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r) ;
+			for (int ch = 0 ; ch < 8 ; ch++)
+				right [ch] += icr * buf [data_r + ch] ;
+			indx_r -= int_inc ;
+			data_r -= 8 ;
+			} ;
 		}
-	while (filter_index > MAKE_INCREMENT_T (0)) ;
+	else
+	{	for (int k = 0 ; k < n_l ; k++)
+		{	double icl = sinc_lerp_coeff (coeffs, fi_l) ;
+			for (int ch = 0 ; ch < 8 ; ch++)
+				left [ch] += icl * buf [data_l + ch] ;
+			fi_l -= increment ;
+			data_l += 8 ;
+			} ;
 
-	for(int ch = 0; ch < channels; ch++)
+		for (int k = 0 ; k < n_r ; k++)
+		{	double icr = sinc_lerp_coeff (coeffs, fi_r) ;
+			for (int ch = 0 ; ch < 8 ; ch++)
+				right [ch] += icr * buf [data_r + ch] ;
+			fi_r -= increment ;
+			data_r -= 8 ;
+			} ;
+		} ;
+
+	for (int ch = 0 ; ch < 8 ; ch++)
 		output [ch] = (float) (scale * (left [ch] + right [ch])) ;
-
-	return ;
-} /* calc_output_multi */
+#endif
+} /* calc_output_oct */
 
 static SRC_ERROR
-sinc_multichan_vari_process (SRC_STATE *state, SRC_DATA *data)
+sinc_oct_vari_process (SRC_STATE *state, SRC_DATA *data)
 {	SINC_FILTER *filter ;
-	double		input_index, src_ratio, count, float_increment, terminate, rem ;
-	increment_t	increment, start_filter_index ;
-	int			half_filter_chan_len, samples_in_hand ;
+	double		input_index, src_ratio, count, float_increment, terminate, rem, scale, inv_src_ratio ;
+	increment_t	increment, start_filter_index, max_filter_index, base_rem, last_increment ;
+	int			half_filter_chan_len, samples_in_hand, base_count, constant_ratio ;
 
 	if (state->private_data == NULL)
 		return SRC_ERR_NO_PRIVATE ;
@@ -1095,22 +1906,32 @@ sinc_multichan_vari_process (SRC_STATE *state, SRC_DATA *data)
 	input_index = state->last_position ;
 
 	rem = fmod_one (input_index) ;
-	filter->b_current = (filter->b_current + state->channels * psf_lrint (input_index - rem)) % filter->b_len ;
+	filter->b_current = sinc_advance_current (filter->b_current, 8 * psf_lrint (input_index - rem), filter->b_len) ;
 	input_index = rem ;
 
 	terminate = 1.0 / src_ratio + 1e-20 ;
+
+	max_filter_index = int_to_fp (filter->coeff_half_len) ;
+	constant_ratio = (fabs (state->last_ratio - data->src_ratio) <= 1e-10) ;
+	inv_src_ratio = 1.0 / src_ratio ;
+	float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
+	increment = double_to_fp (float_increment) ;
+	scale = float_increment / filter->index_inc ;
+	base_count = max_filter_index / increment ;
+	base_rem = max_filter_index - base_count * increment ;
+	last_increment = increment ;
 
 	/* Main processing loop. */
 	while (filter->out_gen < filter->out_count)
 	{
 		/* Need to reload buffer? */
-		samples_in_hand = (filter->b_end - filter->b_current + filter->b_len) % filter->b_len ;
+		samples_in_hand = sinc_samples_in_hand (filter->b_end, filter->b_current, filter->b_len) ;
 
 		if (samples_in_hand <= half_filter_chan_len)
 		{	if ((state->error = prepare_data (filter, state->channels, data, half_filter_chan_len)) != 0)
 				return state->error ;
 
-			samples_in_hand = (filter->b_end - filter->b_current + filter->b_len) % filter->b_len ;
+			samples_in_hand = sinc_samples_in_hand (filter->b_end, filter->b_current, filter->b_len) ;
 			if (samples_in_hand <= half_filter_chan_len)
 				break ;
 			} ;
@@ -1121,22 +1942,336 @@ sinc_multichan_vari_process (SRC_STATE *state, SRC_DATA *data)
 				break ;
 			} ;
 
-		if (filter->out_count > 0 && fabs (state->last_ratio - data->src_ratio) > 1e-10)
-			src_ratio = state->last_ratio + filter->out_gen * (data->src_ratio - state->last_ratio) / filter->out_count ;
-
-		float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
-		increment = double_to_fp (float_increment) ;
+		if (!constant_ratio && filter->out_count > 0)
+		{	src_ratio = state->last_ratio + filter->out_gen * (data->src_ratio - state->last_ratio) / filter->out_count ;
+			inv_src_ratio = 1.0 / src_ratio ;
+			float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
+			increment = double_to_fp (float_increment) ;
+			scale = float_increment / filter->index_inc ;
+			if (increment != last_increment)
+			{	base_count = max_filter_index / increment ;
+				base_rem = max_filter_index - base_count * increment ;
+				last_increment = increment ;
+				} ;
+			} ;
 
 		start_filter_index = double_to_fp (input_index * float_increment) ;
 
-		calc_output_multi (filter, increment, start_filter_index, state->channels, float_increment / filter->index_inc, data->data_out + filter->out_gen) ;
+		calc_output_oct (filter, increment, start_filter_index, base_count, base_rem, scale, data->data_out + filter->out_gen) ;
+		filter->out_gen += 8 ;
+
+		/* Figure out the next index. */
+		input_index += inv_src_ratio ;
+		rem = fmod_one (input_index) ;
+
+		filter->b_current = sinc_advance_current (filter->b_current, 8 * psf_lrint (input_index - rem), filter->b_len) ;
+		input_index = rem ;
+		} ;
+
+	state->last_position = input_index ;
+
+	/* Save current ratio rather then target ratio. */
+	state->last_ratio = src_ratio ;
+
+	data->input_frames_used = filter->in_used / state->channels ;
+	data->output_frames_gen = filter->out_gen / state->channels ;
+
+	return SRC_ERR_NO_ERROR ;
+} /* sinc_oct_vari_process */
+
+static void
+calc_output_multi (SINC_FILTER *filter, increment_t increment, increment_t start_filter_index, int base_count, increment_t base_rem, int channels, double scale, float * SINC_RESTRICT output)
+{	const coeff_t * SINC_RESTRICT coeffs = filter->coeffs ;
+	const float * SINC_RESTRICT buf = filter->buffer ;
+	double * SINC_RESTRICT left = filter->left_calc ;
+	double * SINC_RESTRICT right = filter->right_calc ;
+	increment_t	fi_l, fi_r, r0 ;
+	int			data_l, data_r, coeff_count_l, coeff_count_r, steps, n_l, n_r, common ;
+
+	coeff_count_l = (start_filter_index <= base_rem) ? base_count : (base_count - 1) ;
+	fi_l = start_filter_index + coeff_count_l * increment ;
+	data_l = filter->b_current - channels * coeff_count_l ;
+	steps = 0 ;
+
+	if (data_l < 0) /* Avoid underflow access to filter->buffer. */
+	{	steps = int_div_ceil (-data_l, channels) ;
+		assert (steps <= int_div_ceil (fi_l, increment)) ;
+		fi_l -= increment * steps ;
+		data_l += steps * channels ;
+	}
+	n_l = (fi_l >= MAKE_INCREMENT_T (0)) ? (coeff_count_l - steps + 1 + (start_filter_index >= increment ? 1 : 0)) : 0 ;
+
+	r0 = increment - start_filter_index ;
+	coeff_count_r = (r0 <= base_rem) ? base_count : (base_count - 1) ;
+	fi_r = r0 + coeff_count_r * increment ;
+	data_r = filter->b_current + channels * (1 + coeff_count_r) ;
+	n_r = (r0 > MAKE_INCREMENT_T (0)) ? (coeff_count_r + 1) : MAX (coeff_count_r, 1) ;
+
+	memset (left, 0, sizeof (left [0]) * channels) ;
+	memset (right, 0, sizeof (right [0]) * channels) ;
+	common = MIN (n_l, n_r) ;
+
+	if (fp_fraction_part (increment) == 0)
+	{	int int_inc = fp_to_int (increment) ;
+		double frac_l = (n_l > 0) ? fp_to_double (fi_l) : 0.0 ;
+		double frac_r = fp_to_double (fi_r) ;
+		int indx_l = fp_to_int (fi_l) ;
+		int indx_r = fp_to_int (fi_r) ;
+		int k = 0 ;
+
+		for ( ; k + 3 < common ; k += 4)
+		{	double icl0 = sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l) ;
+			double icl1 = sinc_lerp_coeff_const_frac (coeffs, indx_l - int_inc, frac_l) ;
+			double icl2 = sinc_lerp_coeff_const_frac (coeffs, indx_l - 2 * int_inc, frac_l) ;
+			double icl3 = sinc_lerp_coeff_const_frac (coeffs, indx_l - 3 * int_inc, frac_l) ;
+			const float * SINC_RESTRICT bl0 = buf + data_l ;
+			const float * SINC_RESTRICT bl1 = bl0 + channels ;
+			const float * SINC_RESTRICT bl2 = bl1 + channels ;
+			const float * SINC_RESTRICT bl3 = bl2 + channels ;
+			for (int ch = 0 ; ch < channels ; ch++)
+			{	double acc = left [ch] ;
+				acc += icl0 * bl0 [ch] ;
+				acc += icl1 * bl1 [ch] ;
+				acc += icl2 * bl2 [ch] ;
+				acc += icl3 * bl3 [ch] ;
+				left [ch] = acc ;
+				} ;
+
+			double icr0 = sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r) ;
+			double icr1 = sinc_lerp_coeff_const_frac (coeffs, indx_r - int_inc, frac_r) ;
+			double icr2 = sinc_lerp_coeff_const_frac (coeffs, indx_r - 2 * int_inc, frac_r) ;
+			double icr3 = sinc_lerp_coeff_const_frac (coeffs, indx_r - 3 * int_inc, frac_r) ;
+			const float * SINC_RESTRICT br0 = buf + data_r ;
+			const float * SINC_RESTRICT br1 = br0 - channels ;
+			const float * SINC_RESTRICT br2 = br1 - channels ;
+			const float * SINC_RESTRICT br3 = br2 - channels ;
+			for (int ch = 0 ; ch < channels ; ch++)
+			{	double acc = right [ch] ;
+				acc += icr0 * br0 [ch] ;
+				acc += icr1 * br1 [ch] ;
+				acc += icr2 * br2 [ch] ;
+				acc += icr3 * br3 [ch] ;
+				right [ch] = acc ;
+				} ;
+
+			indx_l -= 4 * int_inc ;
+			indx_r -= 4 * int_inc ;
+			data_l += 4 * channels ;
+			data_r -= 4 * channels ;
+			} ;
+
+		for ( ; k < common ; k++)
+		{	double icl = sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l) ;
+			double icr = sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r) ;
+			const float * SINC_RESTRICT bl = buf + data_l ;
+			const float * SINC_RESTRICT br = buf + data_r ;
+			for (int ch = 0 ; ch < channels ; ch++)
+				left [ch] += icl * bl [ch] ;
+			for (int ch = 0 ; ch < channels ; ch++)
+				right [ch] += icr * br [ch] ;
+			indx_l -= int_inc ;
+			indx_r -= int_inc ;
+			data_l += channels ;
+			data_r -= channels ;
+			} ;
+
+		for (int m = common ; m < n_l ; m++)
+		{	double icl = sinc_lerp_coeff_const_frac (coeffs, indx_l, frac_l) ;
+			const float * SINC_RESTRICT bl = buf + data_l ;
+			for (int ch = 0 ; ch < channels ; ch++)
+				left [ch] += icl * bl [ch] ;
+			indx_l -= int_inc ;
+			data_l += channels ;
+			} ;
+
+		for (int m = common ; m < n_r ; m++)
+		{	double icr = sinc_lerp_coeff_const_frac (coeffs, indx_r, frac_r) ;
+			const float * SINC_RESTRICT br = buf + data_r ;
+			for (int ch = 0 ; ch < channels ; ch++)
+				right [ch] += icr * br [ch] ;
+			indx_r -= int_inc ;
+			data_r -= channels ;
+			} ;
+		}
+	else
+	{	int k = 0 ;
+
+		for ( ; k + 3 < common ; k += 4)
+		{	double icl0 = sinc_lerp_coeff (coeffs, fi_l) ;
+			double icl1 = sinc_lerp_coeff (coeffs, fi_l - increment) ;
+			double icl2 = sinc_lerp_coeff (coeffs, fi_l - 2 * increment) ;
+			double icl3 = sinc_lerp_coeff (coeffs, fi_l - 3 * increment) ;
+			const float * SINC_RESTRICT bl0 = buf + data_l ;
+			const float * SINC_RESTRICT bl1 = bl0 + channels ;
+			const float * SINC_RESTRICT bl2 = bl1 + channels ;
+			const float * SINC_RESTRICT bl3 = bl2 + channels ;
+			for (int ch = 0 ; ch < channels ; ch++)
+			{	double acc = left [ch] ;
+				acc += icl0 * bl0 [ch] ;
+				acc += icl1 * bl1 [ch] ;
+				acc += icl2 * bl2 [ch] ;
+				acc += icl3 * bl3 [ch] ;
+				left [ch] = acc ;
+				} ;
+
+			double icr0 = sinc_lerp_coeff (coeffs, fi_r) ;
+			double icr1 = sinc_lerp_coeff (coeffs, fi_r - increment) ;
+			double icr2 = sinc_lerp_coeff (coeffs, fi_r - 2 * increment) ;
+			double icr3 = sinc_lerp_coeff (coeffs, fi_r - 3 * increment) ;
+			const float * SINC_RESTRICT br0 = buf + data_r ;
+			const float * SINC_RESTRICT br1 = br0 - channels ;
+			const float * SINC_RESTRICT br2 = br1 - channels ;
+			const float * SINC_RESTRICT br3 = br2 - channels ;
+			for (int ch = 0 ; ch < channels ; ch++)
+			{	double acc = right [ch] ;
+				acc += icr0 * br0 [ch] ;
+				acc += icr1 * br1 [ch] ;
+				acc += icr2 * br2 [ch] ;
+				acc += icr3 * br3 [ch] ;
+				right [ch] = acc ;
+				} ;
+
+			fi_l -= 4 * increment ;
+			fi_r -= 4 * increment ;
+			data_l += 4 * channels ;
+			data_r -= 4 * channels ;
+			} ;
+
+		for ( ; k < common ; k++)
+		{	double icl = sinc_lerp_coeff (coeffs, fi_l) ;
+			double icr = sinc_lerp_coeff (coeffs, fi_r) ;
+			const float * SINC_RESTRICT bl = buf + data_l ;
+			const float * SINC_RESTRICT br = buf + data_r ;
+			for (int ch = 0 ; ch < channels ; ch++)
+				left [ch] += icl * bl [ch] ;
+			for (int ch = 0 ; ch < channels ; ch++)
+				right [ch] += icr * br [ch] ;
+			fi_l -= increment ;
+			fi_r -= increment ;
+			data_l += channels ;
+			data_r -= channels ;
+			} ;
+
+		for (int m = common ; m < n_l ; m++)
+		{	double icl = sinc_lerp_coeff (coeffs, fi_l) ;
+			const float * SINC_RESTRICT bl = buf + data_l ;
+			for (int ch = 0 ; ch < channels ; ch++)
+				left [ch] += icl * bl [ch] ;
+			fi_l -= increment ;
+			data_l += channels ;
+			} ;
+
+		for (int m = common ; m < n_r ; m++)
+		{	double icr = sinc_lerp_coeff (coeffs, fi_r) ;
+			const float * SINC_RESTRICT br = buf + data_r ;
+			for (int ch = 0 ; ch < channels ; ch++)
+				right [ch] += icr * br [ch] ;
+			fi_r -= increment ;
+			data_r -= channels ;
+			} ;
+		} ;
+
+	for (int ch = 0 ; ch < channels ; ch++)
+		output [ch] = (float) (scale * (left [ch] + right [ch])) ;
+
+	return ;
+} /* calc_output_multi */
+
+static SRC_ERROR
+sinc_multichan_vari_process (SRC_STATE *state, SRC_DATA *data)
+{	SINC_FILTER *filter ;
+	double		input_index, src_ratio, count, float_increment, terminate, rem, scale, inv_src_ratio ;
+	increment_t	increment, start_filter_index, max_filter_index, base_rem, last_increment ;
+	int			half_filter_chan_len, samples_in_hand, base_count, constant_ratio ;
+
+	if (state->private_data == NULL)
+		return SRC_ERR_NO_PRIVATE ;
+
+	filter = (SINC_FILTER*) state->private_data ;
+
+	/* If there is not a problem, this will be optimised out. */
+	if (sizeof (filter->buffer [0]) != sizeof (data->data_in [0]))
+		return SRC_ERR_SIZE_INCOMPATIBILITY ;
+
+	filter->in_count = data->input_frames * state->channels ;
+	filter->out_count = data->output_frames * state->channels ;
+	filter->in_used = filter->out_gen = 0 ;
+
+	src_ratio = state->last_ratio ;
+
+	if (is_bad_src_ratio (src_ratio))
+		return SRC_ERR_BAD_INTERNAL_STATE ;
+
+	/* Check the sample rate ratio wrt the buffer len. */
+	count = (filter->coeff_half_len + 2.0) / filter->index_inc ;
+	if (MIN (state->last_ratio, data->src_ratio) < 1.0)
+		count /= MIN (state->last_ratio, data->src_ratio) ;
+
+	/* Maximum coefficientson either side of center point. */
+	half_filter_chan_len = state->channels * (int) (psf_lrint (count) + 1) ;
+
+	input_index = state->last_position ;
+
+	rem = fmod_one (input_index) ;
+	filter->b_current = sinc_advance_current (filter->b_current, state->channels * psf_lrint (input_index - rem), filter->b_len) ;
+	input_index = rem ;
+
+	terminate = 1.0 / src_ratio + 1e-20 ;
+
+	max_filter_index = int_to_fp (filter->coeff_half_len) ;
+	constant_ratio = (fabs (state->last_ratio - data->src_ratio) <= 1e-10) ;
+	inv_src_ratio = 1.0 / src_ratio ;
+	float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
+	increment = double_to_fp (float_increment) ;
+	scale = float_increment / filter->index_inc ;
+	base_count = max_filter_index / increment ;
+	base_rem = max_filter_index - base_count * increment ;
+	last_increment = increment ;
+
+	/* Main processing loop. */
+	while (filter->out_gen < filter->out_count)
+	{
+		/* Need to reload buffer? */
+		samples_in_hand = sinc_samples_in_hand (filter->b_end, filter->b_current, filter->b_len) ;
+
+		if (samples_in_hand <= half_filter_chan_len)
+		{	if ((state->error = prepare_data (filter, state->channels, data, half_filter_chan_len)) != 0)
+				return state->error ;
+
+			samples_in_hand = sinc_samples_in_hand (filter->b_end, filter->b_current, filter->b_len) ;
+			if (samples_in_hand <= half_filter_chan_len)
+				break ;
+			} ;
+
+		/* This is the termination condition. */
+		if (filter->b_real_end >= 0)
+		{	if (filter->b_current + input_index + terminate >= filter->b_real_end)
+				break ;
+			} ;
+
+		if (!constant_ratio && filter->out_count > 0)
+		{	src_ratio = state->last_ratio + filter->out_gen * (data->src_ratio - state->last_ratio) / filter->out_count ;
+			inv_src_ratio = 1.0 / src_ratio ;
+			float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
+			increment = double_to_fp (float_increment) ;
+			scale = float_increment / filter->index_inc ;
+			if (increment != last_increment)
+			{	base_count = max_filter_index / increment ;
+				base_rem = max_filter_index - base_count * increment ;
+				last_increment = increment ;
+				} ;
+			} ;
+
+		start_filter_index = double_to_fp (input_index * float_increment) ;
+
+		calc_output_multi (filter, increment, start_filter_index, base_count, base_rem, state->channels, scale, data->data_out + filter->out_gen) ;
 		filter->out_gen += state->channels ;
 
 		/* Figure out the next index. */
-		input_index += 1.0 / src_ratio ;
+		input_index += inv_src_ratio ;
 		rem = fmod_one (input_index) ;
 
-		filter->b_current = (filter->b_current + state->channels * psf_lrint (input_index - rem)) % filter->b_len ;
+		filter->b_current = sinc_advance_current (filter->b_current, state->channels * psf_lrint (input_index - rem), filter->b_len) ;
 		input_index = rem ;
 		} ;
 
