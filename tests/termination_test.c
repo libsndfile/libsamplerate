@@ -24,6 +24,9 @@
 #ifdef ENABLE_SINC_FAST_CONVERTER
 static void simple_test (int converter) ;
 #endif
+#if (defined(ENABLE_SINC_FAST_CONVERTER) || defined(ENABLE_SINC_MEDIUM_CONVERTER) || defined(ENABLE_SINC_BEST_CONVERTER))
+static void ratio_drop_test (int converter, int channels) ;
+#endif
 static void stream_test (int converter, double ratio) ;
 static void init_term_test (int converter, double ratio) ;
 
@@ -66,6 +69,14 @@ main (void)
 	puts ("") ;
 
 	simple_test (SRC_SINC_FASTEST) ;
+	ratio_drop_test (SRC_SINC_FASTEST, 1) ;
+	ratio_drop_test (SRC_SINC_FASTEST, 2) ;
+#endif
+#ifdef ENABLE_SINC_MEDIUM_CONVERTER
+	ratio_drop_test (SRC_SINC_MEDIUM_QUALITY, 1) ;
+#endif
+#ifdef ENABLE_SINC_BEST_CONVERTER
+	ratio_drop_test (SRC_SINC_BEST_QUALITY, 1) ;
 #endif
 
 	return 0 ;
@@ -100,6 +111,136 @@ simple_test (int converter)
 
     return ;
 } /* simple_test */
+#endif
+
+#if (defined(ENABLE_SINC_FAST_CONVERTER) || defined(ENABLE_SINC_MEDIUM_CONVERTER) || defined(ENABLE_SINC_BEST_CONVERTER))
+static void
+ratio_drop_test (int converter, int channels)
+{	SRC_STATE	*src_state ;
+	SRC_DATA	src_data ;
+	float		*in1, *in2, *out ;
+	int			k, error ;
+	const int	in1_frames = 1000 ;
+	int			in2_frames ;
+	const int	out_frames = 256 ;
+
+	printf ("\tratio_drop_test  (%-26s, ch=%d) .... ", src_get_name (converter), channels) ;
+	fflush (stdout) ;
+
+	/* Choose second chunk size so b_end - b_current < 2 * half_filter_chan_len
+	** and b_len - b_end < half_filter_chan_len + 5 at end_of_input, triggering
+	** buffer compaction while b_current < half_filter_chan_len.
+	*/
+	if (converter == SRC_SINC_BEST_QUALITY)
+		in2_frames = 72000 ;
+	else if (converter == SRC_SINC_MEDIUM_QUALITY)
+		in2_frames = 22300 ;
+	else
+		in2_frames = 8838 ;
+
+	in1 = (float *) calloc ((size_t) in1_frames * channels, sizeof (float)) ;
+	in2 = (float *) calloc ((size_t) in2_frames * channels, sizeof (float)) ;
+	out = (float *) calloc ((size_t) out_frames * channels, sizeof (float)) ;
+	if (!in1 || !in2 || !out)
+	{	puts ("calloc failed.") ;
+		exit (1) ;
+		} ;
+
+	for (k = 0 ; k < in1_frames * channels ; k++)
+		in1 [k] = 1.0f ;
+	for (k = 0 ; k < in2_frames * channels ; k++)
+		in2 [k] = 0.0f ;
+
+	if ((src_state = src_new (converter, channels, &error)) == NULL)
+	{	printf ("\n\nLine %d : src_new() failed : %s\n\n", __LINE__, src_strerror (error)) ;
+		exit (1) ;
+		} ;
+
+	/* First call at ratio 1.0 initializes b_current to the small 1.0 half-filter length. */
+	src_data.data_in = in1 ;
+	src_data.data_out = out ;
+	src_data.input_frames = in1_frames ;
+	src_data.output_frames = 1 ;
+	src_data.end_of_input = 0 ;
+	src_data.src_ratio = 1.0 ;
+
+	if ((error = src_process (src_state, &src_data)) != 0)
+	{	printf ("\n\nLine %d : %s\n\n", __LINE__, src_strerror (error)) ;
+		exit (1) ;
+		} ;
+
+	/* Step to 1/256 so output immediately spans the full left half-filter history. */
+	if ((error = src_set_ratio (src_state, 1.0 / 256.0)) != 0)
+	{	printf ("\n\nLine %d : %s\n\n", __LINE__, src_strerror (error)) ;
+		exit (1) ;
+		} ;
+
+	/* Second call drops ratio to 1/256 with end_of_input = 1 so half_filter_chan_len > b_current. */
+	src_data.data_in = in2 ;
+	src_data.data_out = out ;
+	src_data.input_frames = in2_frames ;
+	src_data.output_frames = out_frames ;
+	src_data.end_of_input = 1 ;
+	src_data.src_ratio = 1.0 / 256.0 ;
+
+	if ((error = src_process (src_state, &src_data)) != 0)
+	{	printf ("\n\nLine %d : %s\n\n", __LINE__, src_strerror (error)) ;
+		exit (1) ;
+		} ;
+
+	for (k = 0 ; k < src_data.output_frames_gen * channels ; k++)
+	{	if (!isfinite (out [k]) || fabs (out [k]) > 2.0)
+		{	printf ("\n\nLine %d : corrupted output out[%d] = %f\n\n", __LINE__, k, out [k]) ;
+			exit (1) ;
+			} ;
+		} ;
+
+	/* Compare against a non-compacting second call (slightly fewer trailing zeros)
+	** to verify zero-padding before sample 0 was preserved identically.
+	*/
+	if (src_data.output_frames_gen > 0)
+	{	float first_compacted = out [0] ;
+		SRC_DATA ref_data ;
+
+		src_reset (src_state) ;
+		ref_data.data_in = in1 ;
+		ref_data.data_out = out ;
+		ref_data.input_frames = in1_frames ;
+		ref_data.output_frames = 1 ;
+		ref_data.end_of_input = 0 ;
+		ref_data.src_ratio = 1.0 ;
+		if ((error = src_process (src_state, &ref_data)) != 0
+				|| (error = src_set_ratio (src_state, 1.0 / 256.0)) != 0)
+		{	printf ("\n\nLine %d : %s\n\n", __LINE__, src_strerror (error)) ;
+			exit (1) ;
+			} ;
+
+		ref_data.data_in = in2 ;
+		ref_data.data_out = out ;
+		ref_data.input_frames = in2_frames - 64 ;
+		ref_data.output_frames = out_frames ;
+		ref_data.end_of_input = 1 ;
+		ref_data.src_ratio = 1.0 / 256.0 ;
+		if ((error = src_process (src_state, &ref_data)) != 0)
+		{	printf ("\n\nLine %d : %s\n\n", __LINE__, src_strerror (error)) ;
+			exit (1) ;
+			} ;
+
+		if (fabs (first_compacted - out [0]) > 1e-6)
+		{	printf ("\n\nLine %d : compacted out[0]=%.8f != reference out[0]=%.8f\n\n",
+						__LINE__, first_compacted, out [0]) ;
+			exit (1) ;
+			} ;
+		} ;
+
+	src_delete (src_state) ;
+	free (in1) ;
+	free (in2) ;
+	free (out) ;
+
+	puts ("ok") ;
+	return ;
+} /* ratio_drop_test */
 #endif
 
 static void

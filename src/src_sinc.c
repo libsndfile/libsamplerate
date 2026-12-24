@@ -1154,6 +1154,26 @@ sinc_multichan_vari_process (SRC_STATE *state, SRC_DATA *data)
 /*----------------------------------------------------------------------------------------
 */
 
+static void
+shift_buffer_to_half_len (SINC_FILTER *filter, int half_filter_chan_len)
+{	int len = filter->b_end - filter->b_current ;
+
+	if (filter->b_current >= half_filter_chan_len)
+	{	memmove (filter->buffer, filter->buffer + filter->b_current - half_filter_chan_len,
+						(half_filter_chan_len + len) * sizeof (filter->buffer [0])) ;
+		}
+	else
+	{	int pad = half_filter_chan_len - filter->b_current ;
+
+		memmove (filter->buffer + pad, filter->buffer,
+						filter->b_end * sizeof (filter->buffer [0])) ;
+		memset (filter->buffer, 0, pad * sizeof (filter->buffer [0])) ;
+		} ;
+
+	filter->b_current = half_filter_chan_len ;
+	filter->b_end = filter->b_current + len ;
+} /* shift_buffer_to_half_len */
+
 static SRC_ERROR
 prepare_data (SINC_FILTER *filter, int channels, SRC_DATA *data, int half_filter_chan_len)
 {	int len = 0 ;
@@ -1178,12 +1198,7 @@ prepare_data (SINC_FILTER *filter, int channels, SRC_DATA *data, int half_filter
 		}
 	else
 	{	/* Move data at end of buffer back to the start of the buffer. */
-		len = filter->b_end - filter->b_current ;
-		memmove (filter->buffer, filter->buffer + filter->b_current - half_filter_chan_len,
-						(half_filter_chan_len + len) * sizeof (filter->buffer [0])) ;
-
-		filter->b_current = half_filter_chan_len ;
-		filter->b_end = filter->b_current + len ;
+		shift_buffer_to_half_len (filter, half_filter_chan_len) ;
 
 		/* Now load data at current end of buffer. */
 		len = MAX (filter->b_len - filter->b_current - half_filter_chan_len, 0) ;
@@ -1209,12 +1224,7 @@ prepare_data (SINC_FILTER *filter, int channels, SRC_DATA *data, int half_filter
 
 		if (filter->b_len - filter->b_end < half_filter_chan_len + 5)
 		{	/* If necessary, move data down to the start of the buffer. */
-			len = filter->b_end - filter->b_current ;
-			memmove (filter->buffer, filter->buffer + filter->b_current - half_filter_chan_len,
-							(half_filter_chan_len + len) * sizeof (filter->buffer [0])) ;
-
-			filter->b_current = half_filter_chan_len ;
-			filter->b_end = filter->b_current + len ;
+			shift_buffer_to_half_len (filter, half_filter_chan_len) ;
 			} ;
 
 		filter->b_real_end = filter->b_end ;
