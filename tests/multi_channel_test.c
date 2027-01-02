@@ -36,6 +36,7 @@ fftw_cleanup (void)
 static void simple_test (int converter, int channel_count, double target_snr) ;
 static void process_test (int converter, int channel_count, double target_snr) ;
 static void callback_test (int converter, int channel_count, double target_snr) ;
+static void sinc_channel_parity_test (int converter) ;
 
 int
 main (void)
@@ -66,6 +67,13 @@ main (void)
 		process_test	(SRC_SINC_FASTEST, k, target) ;
 		callback_test	(SRC_SINC_FASTEST, k, target) ;
 		} ;
+	sinc_channel_parity_test (SRC_SINC_FASTEST) ;
+#endif
+#ifdef ENABLE_SINC_MEDIUM_CONVERTER
+	sinc_channel_parity_test (SRC_SINC_MEDIUM_QUALITY) ;
+#endif
+#ifdef ENABLE_SINC_BEST_CONVERTER
+	sinc_channel_parity_test (SRC_SINC_BEST_QUALITY) ;
 #endif
 
 	fftw_cleanup () ;
@@ -365,4 +373,149 @@ callback_test (int converter, int channel_count, double target_snr)
 
 	return ;
 } /* callback_test */
+
+#if (defined(ENABLE_SINC_FAST_CONVERTER) || defined(ENABLE_SINC_MEDIUM_CONVERTER) || defined(ENABLE_SINC_BEST_CONVERTER))
+static void
+sinc_channel_parity_test (int converter)
+{	static const double ratios [] = { 44100.0 / 48000.0, 48000.0 / 44100.0, 0.5, 2.0, 1.0 } ;
+	static const int chan_list [] = { 2, 3, 4, 5, 6, 7, 8, 9, 10 } ;
+	const int frames = 512 ;
+	const int out_cap = 2048 ;
+	float mono_in [512], mono_out [2048] ;
+	float mc_in [512 * 10], mc_out [2048 * 10] ;
+	double freq = 0.037 ;
+
+	printf ("\t%-22s (%-24s) ... ", "channel_parity", src_get_name (converter)) ;
+	fflush (stdout) ;
+
+	gen_windowed_sines (1, &freq, 0.9, mono_in, frames) ;
+
+	for (int r = 0 ; r < ARRAY_LEN (ratios) ; r++)
+	{	SRC_DATA mono_data ;
+		memset (&mono_data, 0, sizeof (mono_data)) ;
+		mono_data.data_in = mono_in ;
+		mono_data.input_frames = frames ;
+		mono_data.data_out = mono_out ;
+		mono_data.output_frames = out_cap ;
+		mono_data.src_ratio = ratios [r] ;
+
+		int error = src_simple (&mono_data, converter, 1) ;
+		if (error != 0)
+		{	printf ("\n\nLine %d : mono src_simple failed : %s\n\n", __LINE__, src_strerror (error)) ;
+			exit (1) ;
+			} ;
+
+		for (int ci = 0 ; ci < ARRAY_LEN (chan_list) ; ci++)
+		{	int ch_cnt = chan_list [ci] ;
+			for (int i = 0 ; i < frames ; i++)
+				for (int c = 0 ; c < ch_cnt ; c++)
+					mc_in [i * ch_cnt + c] = (c & 1) ? -mono_in [i] : mono_in [i] ;
+
+			SRC_DATA mc_data ;
+			memset (&mc_data, 0, sizeof (mc_data)) ;
+			mc_data.data_in = mc_in ;
+			mc_data.input_frames = frames ;
+			mc_data.data_out = mc_out ;
+			mc_data.output_frames = out_cap ;
+			mc_data.src_ratio = ratios [r] ;
+
+			error = src_simple (&mc_data, converter, ch_cnt) ;
+			if (error != 0)
+			{	printf ("\n\nLine %d : %d-ch src_simple failed : %s\n\n", __LINE__, ch_cnt, src_strerror (error)) ;
+				exit (1) ;
+				} ;
+
+			long n_cmp = MIN (mono_data.output_frames_gen, mc_data.output_frames_gen) ;
+			if (labs (mono_data.output_frames_gen - mc_data.output_frames_gen) > 1 || n_cmp < 64)
+			{	printf ("\n\nLine %d : frame count mismatch for %d ch at ratio %g (%ld vs %ld)\n\n",
+					__LINE__, ch_cnt, ratios [r], mc_data.output_frames_gen, mono_data.output_frames_gen) ;
+				exit (1) ;
+				} ;
+
+			for (long i = 0 ; i < n_cmp ; i++)
+			{	for (int c = 0 ; c < ch_cnt ; c++)
+				{	float expected = (c & 1) ? -mono_out [i] : mono_out [i] ;
+					float got = mc_out [i * ch_cnt + c] ;
+					if (fabsf (got - expected) > 1e-6f)
+					{	printf ("\n\nLine %d : mismatch conv=%d ch=%d/%d ratio=%g frame=%ld got=%.9g expected=%.9g\n\n",
+							__LINE__, converter, c, ch_cnt, ratios [r], i, (double) got, (double) expected) ;
+						exit (1) ;
+						} ;
+					} ;
+				} ;
+			} ;
+		} ;
+
+	/* Verify in-call ratio ramping (src_ratio != last_ratio) across mono and 8-ch paths. */
+	{	int error = 0 ;
+		SRC_STATE *st_mono = src_new (converter, 1, &error) ;
+		SRC_STATE *st_oct = src_new (converter, 8, &error) ;
+		if (st_mono == NULL || st_oct == NULL)
+		{	printf ("\n\nLine %d : src_new failed : %s\n\n", __LINE__, src_strerror (error)) ;
+			exit (1) ;
+			} ;
+		for (int i = 0 ; i < frames ; i++)
+			for (int c = 0 ; c < 8 ; c++)
+				mc_in [i * 8 + c] = (c & 1) ? -mono_in [i] : mono_in [i] ;
+
+		SRC_DATA dm, do8 ;
+		memset (&dm, 0, sizeof (dm)) ;
+		memset (&do8, 0, sizeof (do8)) ;
+		dm.data_in = mono_in ;		dm.input_frames = frames ;	dm.data_out = mono_out ;	dm.output_frames = 64 ;		dm.src_ratio = 0.5 ;
+		do8.data_in = mc_in ;		do8.input_frames = frames ;	do8.data_out = mc_out ;		do8.output_frames = 64 ;	do8.src_ratio = 0.5 ;
+		if ((error = src_process (st_mono, &dm)) != 0 || (error = src_process (st_oct, &do8)) != 0)
+		{	printf ("\n\nLine %d : varispeed prime failed : %s\n\n", __LINE__, src_strerror (error)) ;
+			exit (1) ;
+			} ;
+
+		dm.data_in = mono_in ;		dm.input_frames = frames ;	dm.data_out = mono_out ;	dm.output_frames = 1500 ;	dm.src_ratio = 2.0 ;	dm.end_of_input = 1 ;
+		do8.data_in = mc_in ;		do8.input_frames = frames ;	do8.data_out = mc_out ;		do8.output_frames = 1500 ;	do8.src_ratio = 2.0 ;	do8.end_of_input = 1 ;
+		if ((error = src_process (st_mono, &dm)) != 0 || (error = src_process (st_oct, &do8)) != 0)
+		{	printf ("\n\nLine %d : varispeed ramp failed : %s\n\n", __LINE__, src_strerror (error)) ;
+			exit (1) ;
+			} ;
+		/* At fixed 0.5 ratio, remaining ~896 input frames yield ~448 output frames; ramping 0.5->2.0 yields >650. */
+		if (dm.output_frames_gen < 650 || do8.output_frames_gen < 650 || labs (dm.output_frames_gen - do8.output_frames_gen) > 4)
+		{	printf ("\n\nLine %d : varispeed ramp frame count bad (%ld vs %ld)\n\n",
+				__LINE__, dm.output_frames_gen, do8.output_frames_gen) ;
+			exit (1) ;
+			} ;
+		long n_ramp = MIN (dm.output_frames_gen, do8.output_frames_gen) ;
+		for (long i = 0 ; i < n_ramp ; i++)
+			for (int c = 0 ; c < 8 ; c++)
+			{	float expected = (c & 1) ? -mono_out [i] : mono_out [i] ;
+				float got = mc_out [i * 8 + c] ;
+				if (fabsf (got - expected) > 1e-6f)
+				{	printf ("\n\nLine %d : ramp mismatch ch=%d frame=%ld got=%.9g expected=%.9g\n\n",
+						__LINE__, c, i, (double) got, (double) expected) ;
+					exit (1) ;
+					} ;
+				} ;
+		src_delete (st_mono) ;
+		src_delete (st_oct) ;
+		} ;
+
+	/* Verify exact tail-tap boundary (filter_index == max_r) on unit impulse. */
+	if (converter == SRC_SINC_FASTEST)
+	{	float imp_in [64], imp_out [4096] ;
+		memset (imp_in, 0, sizeof (imp_in)) ;
+		imp_in [0] = 1.0f ;
+		SRC_DATA imp_data ;
+		memset (&imp_data, 0, sizeof (imp_data)) ;
+		imp_data.data_in = imp_in ;
+		imp_data.input_frames = 64 ;
+		imp_data.data_out = imp_out ;
+		imp_data.output_frames = 4096 ;
+		imp_data.src_ratio = 64.0 ;
+		int error = src_simple (&imp_data, converter, 1) ;
+		if (error != 0 || fabsf (imp_out [1231]) < 1e-7f || imp_out [1232] != 0.0f)
+		{	printf ("\n\nLine %d : tail-tap boundary failed (err=%d out[1231]=%.9g out[1232]=%.9g)\n\n",
+				__LINE__, error, (double) imp_out [1231], (double) imp_out [1232]) ;
+			exit (1) ;
+			} ;
+		} ;
+
+	puts ("ok") ;
+} /* sinc_channel_parity_test */
+#endif
 
